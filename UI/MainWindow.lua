@@ -350,6 +350,7 @@ function ns.ShowDonatePopup()
         copyBox = CreateFrame("Frame", "EzWoWErrorCatcherDonate", UIParent, "BackdropTemplate")
         copyBox:SetSize(390, 116)
         copyBox:SetPoint("CENTER", UIParent, "CENTER", 0, 120)
+        copyBox:EnableMouse(true)   -- a click on the drawn box stays on it
         UIKit:ApplyBackdrop(copyBox)
         copyBox:SetBackdropColor(S().bgPrimary[1], S().bgPrimary[2], S().bgPrimary[3], 0.98)
         copyBox:SetBackdropBorderColor(rgba(S().accent))

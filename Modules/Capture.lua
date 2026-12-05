@@ -69,35 +69,160 @@ local function getLog()
 end
 ns.GetLog = getLog
 
+-- This session's rows by key, so a repeat is found without going through the whole log.
+-- Rebuilt from the log when the session (or the log table) changes; rows leave it when they leave the log.
+local index, indexSession, indexLog = {}, nil, nil
+local function findEntry(key, session)
+    local log = getLog()
+    if indexSession ~= session or indexLog ~= log then
+        index, indexSession, indexLog = {}, session, log
+        for _, e in ipairs(log) do
+            if e.session == session and e.key then index[e.key] = e end
+        end
+    end
+    local e = index[key]
+    if e and e.session == session then return e end
+    return nil
+end
+
 local function prune(log)
     if #log <= ns.MAX_ENTRIES then return end
     table.sort(log, function(a, b) return (a.last or 0) > (b.last or 0) end)
-    for i = #log, ns.MAX_ENTRIES + 1, -1 do log[i] = nil end
+    for i = #log, ns.MAX_ENTRIES + 1, -1 do
+        local e = log[i]
+        if e and e.key and index[e.key] == e then index[e.key] = nil end
+        log[i] = nil
+    end
+end
+
+-----------------------------------------------------------------------------
+-- Subscribers (api 1): another EzWoW tool gets every row with how many times it was seen this session
+-----------------------------------------------------------------------------
+-- Subscribe(fn) or Subscribe(id, fn): fn(row) runs in pcall, one function per id (the function itself when no id).
+-- row = { kind = "error"|"blocked"|"warning", id (the same for one row all session), n (count this session),
+--         new (first time this session), msg, stack, addon, context, session, t }
+-- n always counts from the start of the session, so a row delivered twice, or read again with SessionRows(),
+-- never counts twice. Blocked actions and new rows are delivered at once (a blocked action while the refused
+-- call is still running); repeats of a row at most once a second, with the latest count.
+ns.api = 1
+local subscribers, subscriberCount = {}, 0
+local rowIds = setmetatable({}, { __mode = "k" })
+local nextRowId = 0
+local lastSent = setmetatable({}, { __mode = "k" })
+local waiting = setmetatable({}, { __mode = "k" })
+local flushQueued, delivering = false, false
+local queueFlush
+
+local function rowView(entry, isNew)
+    local id = rowIds[entry]
+    if not id then
+        nextRowId = nextRowId + 1
+        id = nextRowId
+        rowIds[entry] = id
+    end
+    return { kind = entry.kind, id = id, n = entry.count or 1, new = isNew and true or false, msg = entry.message,
+        stack = entry.stack, addon = entry.addon, context = entry.context, session = entry.session, t = entry.last }
+end
+
+local function sendNow(entry, isNew)
+    if delivering then
+        -- (a subscriber made another error through a protected call: it goes out with the next flush)
+        waiting[entry] = true
+        queueFlush()
+        return
+    end
+    delivering = true
+    lastSent[entry] = GetTime and GetTime() or 0
+    waiting[entry] = nil
+    for _, fn in pairs(subscribers) do pcall(fn, rowView(entry, isNew)) end
+    delivering = false
+end
+
+local function flushWaiting()
+    flushQueued = false
+    local now = GetTime and GetTime() or 0
+    local later = false
+    local due = {}
+    for entry in pairs(waiting) do
+        if now - (lastSent[entry] or -10) >= 1 then due[#due + 1] = entry else later = true end
+    end
+    for _, entry in ipairs(due) do sendNow(entry, false) end
+    if later then queueFlush() end
+end
+
+queueFlush = function()
+    if flushQueued then return end
+    if not (C_Timer and C_Timer.After) then return end
+    flushQueued = true
+    C_Timer.After(1, flushWaiting)
+end
+
+local function deliver(entry, isNew)
+    if subscriberCount == 0 then return end
+    local now = GetTime and GetTime() or 0
+    if isNew or entry.kind == "blocked" or now - (lastSent[entry] or -10) >= 1 then
+        sendNow(entry, isNew)
+    else
+        waiting[entry] = true
+        queueFlush()
+    end
+end
+
+function ns.Subscribe(id, fn)
+    if fn == nil and type(id) == "function" then fn = id end
+    if id == nil or type(fn) ~= "function" then return false end
+    if subscribers[id] == nil then subscriberCount = subscriberCount + 1 end
+    subscribers[id] = fn
+    return true
+end
+
+function ns.Unsubscribe(id)
+    if id ~= nil and subscribers[id] ~= nil then
+        subscribers[id] = nil
+        subscriberCount = subscriberCount - 1
+    end
+end
+
+function ns.Session()
+    return ns.db and ns.db.session or 0
+end
+
+-- this session's rows, as the subscribers get them (to catch up on rows from before subscribing)
+function ns.SessionRows()
+    local out = {}
+    local session = ns.db and ns.db.session
+    if not session then return out end
+    for _, e in ipairs(getLog()) do
+        if e.session == session then out[#out + 1] = rowView(e, false) end
+    end
+    return out
 end
 
 local function store(entry)
     local log = getLog()
     local session = ns.db and ns.db.session or 0
-    for _, old in ipairs(log) do
-        if old.session == session and old.key == entry.key then
-            old.count = (old.count or 1) + 1
-            old.last = entry.last
-            if entry.kind == "blocked" and entry.stack then
-                -- the latest one: the same refused call can come from different code
-                old.stack, old.context = entry.stack, entry.context
-            end
-            if (not old.stack or old.stack == "") and entry.stack then old.stack = entry.stack end
-            if (not old.locals or old.locals == "") and entry.locals then old.locals = entry.locals end
-            notify()
-            return
+    local old = findEntry(entry.key, session)
+    if old then
+        old.count = (old.count or 1) + 1
+        old.last = entry.last
+        if entry.kind == "blocked" and entry.stack then
+            -- the latest one: the same refused call can come from different code
+            old.stack, old.context = entry.stack, entry.context
         end
+        if (not old.stack or old.stack == "") and entry.stack then old.stack = entry.stack end
+        if (not old.locals or old.locals == "") and entry.locals then old.locals = entry.locals end
+        notify()
+        deliver(old, false)
+        return
     end
     entry.session = session
     log[#log + 1] = entry
+    if indexSession == session and indexLog == log and entry.key then index[entry.key] = entry end
     prune(log)
     ns.unseen = ns.unseen + 1
     if chatNotice then pcall(chatNotice, entry) end
     notify()
+    deliver(entry, true)
 end
 
 local function clip(text, maxLen)
@@ -129,6 +254,21 @@ local function record(kind, message, stack, locals, addon, context)
 end
 ns.Record = record
 
+-- A repeat of an error already kept this session that has its stack (and locals): count it without reading
+-- the stack again, which is the slow part. Same result as store() for such a row.
+local function countKnownError(message)
+    if not ns.db then return false end
+    local key = "error\001" .. clip(safeString(message) or "?", MAX_MESSAGE)
+    local old = findEntry(key, ns.db.session or 0)
+    if not old or not old.stack or old.stack == "" then return false end
+    if (not old.locals or old.locals == "") and type(debuglocals) == "function" then return false end
+    old.count = (old.count or 1) + 1
+    old.last = now()
+    notify()
+    deliver(old, false)
+    return true
+end
+
 -----------------------------------------------------------------------------
 -- Error handler hook
 -----------------------------------------------------------------------------
@@ -142,10 +282,13 @@ local function errorHandler(message, ...)
     if inHandler then return end
     inHandler = true
     if type(geterrorhandler) == "function" and geterrorhandler() ~= errorHandler then inChain = true end
-    local okStack, stack = pcall(debugstack, 3)
-    local okLocals, locals = false, nil
-    if type(debuglocals) == "function" then okLocals, locals = pcall(debuglocals, 4) end
-    pcall(record, "error", message, okStack and stack or nil, okLocals and locals or nil)
+    local okKnown, known = pcall(countKnownError, message)
+    if not (okKnown and known) then
+        local okStack, stack = pcall(debugstack, 3)
+        local okLocals, locals = false, nil
+        if type(debuglocals) == "function" then okLocals, locals = pcall(debuglocals, 4) end
+        pcall(record, "error", message, okStack and stack or nil, okLocals and locals or nil)
+    end
     -- the flag stays set while the other handlers run, so a way back to us ends above
     if outerHandler then pcall(outerHandler, message, ...) end
     local result
@@ -175,6 +318,16 @@ local function installHandler()
 end
 -- as early as possible: errors from addons that load after this file are caught
 installHandler()
+
+-- api 1: handlerActive is false when another handler was set over ours and has not called it
+function ns.Status()
+    local active = inChain
+    if not active and type(geterrorhandler) == "function" then
+        local ok, current = pcall(geterrorhandler)
+        active = ok and current == errorHandler
+    end
+    return { api = ns.api, handlerActive = active and true or false, dropped = 0, session = ns.db and ns.db.session or 0 }
+end
 
 -----------------------------------------------------------------------------
 -- Blocked actions: which code made the call, and what was going on
@@ -321,11 +474,13 @@ function ns.RemoveEntry(entry)
     for i, e in ipairs(log) do
         if e == entry then table.remove(log, i) break end
     end
+    if entry and entry.key and index[entry.key] == entry then index[entry.key] = nil end
     flushNotify()
 end
 
 function ns.ClearLog()
     wipe(getLog())
+    index, indexSession = {}, nil
     ns.unseen = 0
     flushNotify()
 end

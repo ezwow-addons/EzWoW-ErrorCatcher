@@ -411,13 +411,32 @@ end
 -----------------------------------------------------------------------------
 -- Pop-up pick list (one open at a time, closes on an outside click)
 -----------------------------------------------------------------------------
-local menu, catcher
+local menu, menuWatch
 
 local function hideMenu()
     if menu then menu:Hide() end
-    if catcher then catcher:Hide() end
 end
 UIKit.HideMenu = hideMenu
+
+-- A press anywhere outside the open menu (and its button) closes it. Nothing is
+-- laid over the screen, so that press still reaches what is under the mouse.
+-- (2026-12-03: an invisible full-screen button used to eat that click.)
+local function watchOutsideClicks(on)
+    if not menuWatch then
+        menuWatch = CreateFrame("Frame")
+        menuWatch:SetScript("OnEvent", function()
+            if not (menu and menu:IsShown()) or menu:IsMouseOver() then return end
+            local anchor = menu.anchor
+            if anchor and anchor.IsMouseOver and anchor:IsVisible() and anchor:IsMouseOver() then return end
+            hideMenu()
+        end)
+    end
+    if on then
+        pcall(menuWatch.RegisterEvent, menuWatch, "GLOBAL_MOUSE_DOWN")
+    else
+        pcall(menuWatch.UnregisterEvent, menuWatch, "GLOBAL_MOUSE_DOWN")
+    end
+end
 
 -- items = { { value, text, sub, color } ... }; opts = { columns, width, current, onSelect }
 function UIKit:ShowMenu(anchor, items, opts)
@@ -427,23 +446,17 @@ function UIKit:ShowMenu(anchor, items, opts)
         return
     end
     if not menu then
-        catcher = CreateFrame("Button", nil, UIParent)
-        catcher:SetAllPoints(UIParent)
-        catcher:SetFrameStrata("FULLSCREEN_DIALOG")
-        catcher:RegisterForClicks("AnyUp")
-        catcher:SetScript("OnClick", hideMenu)
-        catcher:Hide()
-
         menu = CreateFrame("Frame", nil, UIParent, "BackdropTemplate")
         menu:SetFrameStrata("FULLSCREEN_DIALOG")
         menu:SetClampedToScreen(true)
         menu:EnableMouse(true)
         self:ApplyBackdrop(menu, 1, 1)
         menu.rows = {}
-        menu:SetScript("OnHide", function() if catcher then catcher:Hide() end end)
+        menu:Hide()
+        menu:SetScript("OnShow", function() watchOutsideClicks(true) end)
+        menu:SetScript("OnHide", function() watchOutsideClicks(false) end)
     end
-    catcher:SetFrameLevel(1)
-    menu:SetFrameLevel(catcher:GetFrameLevel() + 10)
+    menu:SetFrameLevel(11)
     menu:SetBackdropColor(S.bgPrimary[1], S.bgPrimary[2], S.bgPrimary[3], 0.99)
     menu:SetBackdropBorderColor(rgba(S.accent))
     menu.anchor = anchor
@@ -507,7 +520,6 @@ function UIKit:ShowMenu(anchor, items, opts)
     else
         menu:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 0, -2)
     end
-    catcher:Show()
     menu:Show()
     menu:Raise()
 end

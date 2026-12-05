@@ -34,7 +34,7 @@ local _, ns = ...
 local type, pairs, ipairs, pcall, tonumber, select = type, pairs, ipairs, pcall, tonumber, select
 local abs, huge = math.abs, math.huge
 
-local LIB_VERSION = 26
+local LIB_VERSION = 27
 
 -- one table for every copy, so a newer copy loaded later updates the
 -- functions the older addons already hold
@@ -315,6 +315,9 @@ local function keyButton()
     local b = CreateFrame("Button", "EzWoWPadNavKey", UIParent)
     b:SetSize(1, 1)
     b:SetPoint("TOPLEFT")
+    -- never drawn, so it never takes the mouse: only the override bindings click it (2026-12-03 user:
+    -- what can't be seen must not catch clicks)
+    b:EnableMouse(false)
     b:RegisterForClicks("AnyDown")
     b:SetScript("OnClick", function(_, key)
         if lib.OnButton then pcall(lib.OnButton, key) end
