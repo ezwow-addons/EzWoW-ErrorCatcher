@@ -1,7 +1,9 @@
-# v1.0.24
+# v1.0.25
 
 ### 한국어
-- 기존 기능을 재배포했습니다.
+- 같은 오류가 되풀이될 때 처리가 가벼워졌습니다.
+- 후원 주소 창의 빈 곳을 누르면 뒤가 눌리던 문제를 수정했습니다.
 
 ### English
-- Rebuilt the existing addon for this release.
+- Repeated errors are now handled with less work.
+- Clicking empty space in the donation box no longer clicks what is behind it.
