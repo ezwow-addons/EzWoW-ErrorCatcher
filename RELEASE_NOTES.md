@@ -1,9 +1,9 @@
-# v1.0.25
+# v1.0.26
 
 ### 한국어
-- 같은 오류가 되풀이될 때 처리가 가벼워졌습니다.
-- 후원 주소 창의 빈 곳을 누르면 뒤가 눌리던 문제를 수정했습니다.
+
+- 공유 기록을 EzWoW 채널에서 주고받고, 대량 기록을 여러 프레임에 나눠 처리합니다.
 
 ### English
-- Repeated errors are now handled with less work.
-- Clicking empty space in the donation box no longer clicks what is behind it.
+
+- Shared records now use the EzWoW channel, and large record batches are processed over multiple frames.
