@@ -18,8 +18,7 @@
 --     (an addon whisper back); records found now go to everyone at once;
 --   * so a record goes to a player once, not again and again. Once in 7 to
 --     14 days a player takes everything from the start again.
---   * copies up to version 12 still get the records they lack in their own
---     form while their players are around.
+--   * peers use numbered messages. The old unnumbered sweeps are retired.
 -- Received records:
 --   * facts by ID (quest NPCs, drops) wait until enough different players
 --     sent the same one: one from the party, raid or guild, two from the
@@ -39,7 +38,7 @@ local ADDON_NAME, ns = ...
 local type, pairs, ipairs, tonumber, tostring, pcall, next = type, pairs, ipairs, tonumber, tostring, pcall, next
 local floor, format, concat, max, min = math.floor, string.format, table.concat, math.max, math.min
 
-local LIB_VERSION = 22
+local LIB_VERSION = 29
 
 -- one table for every copy (a newer copy updates the functions in it)
 local lib = _G.EzWoW_Share
@@ -184,7 +183,9 @@ local TEXTS = {
         resultOk = "sent", resultFail = "failed (%s)",
         sumOn = "Sharing on", sumOff = "Sharing off. Nothing is sent or received.",
         sumChannel = "channel %d (%s players), %d to whisper", sumNoChannel = "channel not used",
-        sumChannelWait = "joining the channel",
+        sumChannelWait = "joining the channel", sumChannelFailed = "channel join failed",
+        channelJoined = "Shared channel: %d. %s",
+        channelJoinStatus = "Shared channel %s, attempt %d: %s", channelJoinNoReply = "join not confirmed",
         sumSession = "This session: %d records from %d players (new %d, waiting %d), %d messages sent (%s)",
         sumLast = "Last send: %s",
         btnShareOn = "Sharing: on", btnShareOff = "Sharing: off",
@@ -305,7 +306,9 @@ local TEXTS = {
         resultOk = "보냄", resultFail = "실패 (%s)",
         sumOn = "공유 켜짐", sumOff = "공유 꺼짐. 보내지도 받지도 않습니다.",
         sumChannel = "채널 %d번 (%s명), 귓속말 대상 %d명", sumNoChannel = "채널 안 씀",
-        sumChannelWait = "채널 들어가는 중",
+        sumChannelWait = "채널 들어가는 중", sumChannelFailed = "채널 참여 실패",
+        channelJoined = "공유 채널: %d. %s",
+        channelJoinStatus = "공유 채널 %s 참여 시도 %d회: %s", channelJoinNoReply = "참여 확인 응답 없음",
         sumSession = "이번 접속: 받은 기록 %d개 (%d명, 새 기록 %d개, 확인 대기 %d개), 보낸 메시지 %d개 (%s)",
         sumLast = "마지막 보내기: %s",
         btnShareOn = "공유: 켜짐", btnShareOff = "공유: 꺼짐",
@@ -509,6 +512,7 @@ do
             lib.settingsAt, lib.settingsSnap = at, asText(cur, 0)
         end
         merge(data, shape(saved), 0)
+        lib.savedGeneration = (lib.savedGeneration or 0) + 1
         -- the lookups made from the records are built again (not there yet
         -- while this file loads)
         if lib.LookupsChanged then lib.LookupsChanged() end
@@ -1226,7 +1230,7 @@ end
 -- Messages: encoding
 -----------------------------------------------------------------------------
 local PREFIX = "EzWoWQData"           -- at most 16 characters (the quest addon's, kept)
-local CHANNEL_NAME = "EzWoWQuestData"
+local sharedChannel = { name = "EzWoW", padPrefix = "EzWoWP", retired = { "EzWoWQuestData", "EzWoWQData" } }
 local MAX_MSG = 240                   -- addon messages are limited to 255 bytes
 local SEND_EVERY = 8                  -- seconds between outgoing messages
 local CONFIRM_GROUP, CONFIRM_PUBLIC = 1, 2
@@ -1297,34 +1301,55 @@ local function locale()
     return loc
 end
 
+-- Snapshot the keys before yielding: events can add or remove entries between frames.
+function lib.ScanPairs(rows, pause)
+    if not pause then return pairs(rows) end
+    local keys = {}
+    for key in pairs(rows) do keys[#keys + 1] = key end
+    local i = 0
+    return function()
+        while i < #keys do
+            i = i + 1
+            local key = keys[i]
+            local value = rows[key]
+            if value ~= nil then return key, value end
+        end
+    end
+end
+
 -- This character's own records, as message parts: { kind, body, version }
 -- (body has no ";"). Version 1 kinds are the quest records older copies of
 -- the quest addon read too.
-local function ownRecords()
+local function ownRecords(pause)
     local list = {}
     local d = lib.Data()
     local q = d.quest
+    local scan = lib.ScanPairs
     for code, storeName in pairs({ E = "questEnders", S = "questGivers" }) do
-        for questID, rec in pairs(q[storeName]) do
+        for questID, rec in scan(q[storeName], pause) do
             if type(questID) == "number" and type(rec) == "table" and not rec.shared and type(rec.key) == "string" then
                 local kind, id = rec.key:match("^(%a)%a*:(%d+)$")
                 if kind == "n" or kind == "o" then
-                    list[#list + 1] = { code, questID .. "," .. kind .. "," .. id .. (spotText(rec.spot) and ("," .. spotText(rec.spot)) or ""), 1 }
+                    local text = spotText(rec.spot)
+                    list[#list + 1] = { code, questID .. "," .. kind .. "," .. id .. (text and ("," .. text) or ""), 1 }
                 end
             end
+            if pause then pause() end
         end
     end
-    for questID, spots in pairs(q.questEventSpots) do
+    for questID, spots in scan(q.questEventSpots, pause) do
         if type(questID) == "number" and type(spots) == "table" then
-            for index, spot in pairs(spots) do
+            for index, spot in scan(spots, pause) do
                 local text = type(index) == "number" and type(spot) == "table" and not spot.shared and spotText(spot)
                 if text then list[#list + 1] = { "V", questID .. "," .. index .. "," .. text, 1 } end
+                if pause then pause() end
             end
         end
+        if pause then pause() end
     end
-    for itemID, ids in pairs(q.questDropItems) do
+    for itemID, ids in scan(q.questDropItems, pause) do
         if type(itemID) == "number" and type(ids) == "table" then
-            for id, value in pairs(ids) do
+            for id, value in scan(ids, pause) do
                 if type(id) == "number" and value == true then
                     list[#list + 1] = { "I", itemID .. ",n," .. id, 1 }
                 elseif type(id) == "string" and type(value) == "table" and not value.shared then
@@ -1332,13 +1357,15 @@ local function ownRecords()
                     local text = objectID and spotText(value)
                     if text then list[#list + 1] = { "I", itemID .. ",o," .. objectID .. "," .. text, 1 } end
                 end
+                if pause then pause() end
             end
         end
+        if pause then pause() end
     end
-    for key, ids in pairs(q.questDropSources) do
+    for key, ids in scan(q.questDropSources, pause) do
         local name = cleanName(key)
         if name and type(ids) == "table" then
-            for id, value in pairs(ids) do
+            for id, value in scan(ids, pause) do
                 if type(id) == "number" and value == true then
                     list[#list + 1] = { "D", id .. "," .. name, 1 }
                 elseif type(id) == "string" and type(value) == "table" and not value.shared then
@@ -1346,48 +1373,76 @@ local function ownRecords()
                     local text = objectID and spotText(value)
                     if text then list[#list + 1] = { "O", objectID .. "," .. text .. "," .. name, 1 } end
                 end
+                if pause then pause() end
             end
         end
+        if pause then pause() end
     end
     -- R: rare sighting "npcID,mapID,x,y,age"
     local t = now()
-    for npcID, r in pairs(d.rare) do
+    for npcID, r in scan(d.rare, pause) do
         if type(npcID) == "number" and type(r) == "table" and not r.shared and type(r.t) == "number"
             and t - r.t < RARE_SEND_AGE and type(r.m) == "number" then
             list[#list + 1] = { "R", format("%d,%d,%s,%s,%d", npcID, r.m, tostring(r.x), tostring(r.y), max(0, t - r.t)), 2, r.t }
         end
+        if pause then pause() end
     end
     -- L: drop "n123,itemID" / "o123,itemID"
-    for src, items in pairs(d.drops) do
+    for src, items in scan(d.drops, pause) do
         if type(src) == "string" and type(items) == "table" then
-            for itemID, v in pairs(items) do
+            for itemID, v in scan(items, pause) do
                 if type(itemID) == "number" and type(v) == "number" then
                     list[#list + 1] = { "L", src .. "," .. itemID, 2 }
                 end
+                if pause then pause() end
             end
         end
+        if pause then pause() end
     end
     -- G: where an object was looted "objectID,continent,x,y"
-    for objectID, spots in pairs(d.gather) do
+    for objectID, spots in scan(d.gather, pause) do
         if type(objectID) == "number" and type(spots) == "table" then
             for _, s in ipairs(spots) do
+                if pause then pause() end
                 local text = not s.shared and spotText(s)
                 if text then list[#list + 1] = { "G", objectID .. "," .. text, 2 } end
             end
         end
+        if pause then pause() end
     end
     -- kinds other EzWoW addons registered (fishing spots, flight times...)
-    for code, spec in pairs(lib.kinds) do
+    local function ownBodies(spec)
+        if not pause or not spec.budgetOwn then return pcall(spec.own) end
+        -- Keep errors isolated per kind. Lua 5.1 cannot yield through pcall.
+        local job = coroutine.create(spec.own)
+        local steps = 0
+        local function step()
+            steps = steps + 1
+            if steps >= 16 then
+                steps = 0
+                coroutine.yield()
+            end
+        end
+        local ok, bodies = coroutine.resume(job, step)
+        while ok and coroutine.status(job) ~= "dead" do
+            pause(16)
+            ok, bodies = coroutine.resume(job)
+        end
+        return ok, bodies
+    end
+    for code, spec in scan(lib.kinds, pause) do
         if type(spec.own) == "function" then
-            local ok, bodies = pcall(spec.own)
+            local ok, bodies = ownBodies(spec)
             if ok and type(bodies) == "table" then
                 for _, body in ipairs(bodies) do
+                    if pause then pause() end
                     if type(body) == "string" and body ~= "" and not body:find("[;|]") and #body < 200 then
                         list[#list + 1] = { code, body, 2 }
                     end
                 end
             end
         end
+        if pause then pause() end
     end
     return list
 end
@@ -1784,27 +1839,35 @@ local function receive(kind, body, hash, needed)
     end
 end
 
-local playerFull
+-- The realm suffix is optional. A Forever surname is part of the character's name.
+local function baseName(name)
+    if type(name) ~= "string" or isSecret(name) then return nil end
+    local base = name:match("^%s*([^%-]+)")
+    if not base then return nil end
+    base = base:gsub("%s+$", "")
+    return base ~= "" and base or nil
+end
 
--- the sender may come as "name-realm", "name" or "name surname"
-local playerWithSurname
+local playerName, playerFull, playerWithSurname
 local function isMe(sender)
-    if not playerFull then
+    if not playerName then
         local name, second = nil, nil
         if UnitName then name, second = UnitName("player") end
+        playerName = baseName(name)
+        if not playerName then return false end
         local realm = (GetNormalizedRealmName and GetNormalizedRealmName()) or ""
-        playerFull = (name or "") .. "-" .. realm
-        -- (a realm never comes with a space, so this can't match another player)
-        if type(name) == "string" and type(second) == "string" and second ~= ""
-            and not isSecret(second) then
-            playerWithSurname = name .. " " .. second
+        playerFull = playerName .. "-" .. realm
+        local full = type(GetUnitName) == "function" and baseName(GetUnitName("player", true)) or playerName
+        if full:find(" ", 1, true) then
+            playerWithSurname = full
+        elseif type(second) == "string" and not isSecret(second) and second ~= "" then
+            playerWithSurname = playerName .. " " .. second
         end
     end
-    if sender == playerFull or (playerWithSurname and sender == playerWithSurname) then return true end
+    if playerWithSurname then return baseName(sender) == playerWithSurname end
+    if sender == playerFull then return true end
     local short = Ambiguate and Ambiguate(sender, "none")
-    if short == nil then return false end
-    if playerWithSurname and short == playerWithSurname then return true end
-    return UnitName and short == UnitName("player")
+    return short == playerName
 end
 
 -- true when a sender hash is this character's (its own messages coming back)
@@ -1812,8 +1875,7 @@ function lib.IsOwnHash(hash)
     hash = tonumber(hash)
     if not hash then return false end
     isMe("")
-    local name = UnitName and UnitName("player")
-    for _, n in ipairs({ playerFull, playerWithSurname, name }) do
+    for _, n in pairs({ playerFull, playerWithSurname, playerName }) do
         if type(n) == "string" and n ~= "" and senderHash(n) == hash then return true end
     end
     return false
@@ -2005,14 +2067,16 @@ function lib.GetVendors(itemID)
 end
 
 lib.RegisterKind(VENDOR_KIND, {
-    own = function()
+    budgetOwn = true,
+    own = function(pause)
         local out = {}
-        for npcID, row in pairs(vendorStore()) do
+        for npcID, row in lib.ScanPairs(vendorStore(), pause) do
             if type(npcID) == "number" and type(row) == "table" and type(row.own) == "table" then
                 local head = npcID .. ","
                 local parts = {}
                 local size = #head
                 for _, id in ipairs(row.own) do
+                    if pause then pause() end
                     local code = b36(id)
                     if size + #code + 1 > 180 then
                         out[#out + 1] = head .. table.concat(parts, ".")
@@ -2023,6 +2087,7 @@ lib.RegisterKind(VENDOR_KIND, {
                 end
                 if #parts > 0 then out[#out + 1] = head .. table.concat(parts, ".") end
             end
+            if pause then pause() end
         end
         return out
     end,
@@ -2147,13 +2212,15 @@ do
     end
 
     lib.RegisterKind(PLACE_KIND, {
-        own = function()
+        budgetOwn = true,
+        own = function(pause)
             local out = {}
-            for npcID, row in pairs(placeStore()) do
+            for npcID, row in lib.ScanPairs(placeStore(), pause) do
                 if type(npcID) == "number" and type(row) == "table" and VALID_SIDE[row.side] then
                     local text = spotText(row.spot)
                     out[#out + 1] = npcID .. "," .. row.side .. (text and ("," .. text) or "")
                 end
+                if pause then pause() end
             end
             return out
         end,
@@ -2222,12 +2289,14 @@ function lib.InstanceOf(npcID)
 end
 
 lib.RegisterKind(INSTANCE_KIND, {
-    own = function()
+    budgetOwn = true,
+    own = function(pause)
         local out = {}
-        for npcID, row in pairs(lib.Store(INSTANCE_KIND)) do
+        for npcID, row in lib.ScanPairs(lib.Store(INSTANCE_KIND), pause) do
             if type(npcID) == "number" and type(row) == "table" and type(row.own) == "number" then
                 out[#out + 1] = npcID .. "," .. row.own
             end
+            if pause then pause() end
         end
         return out
     end,
@@ -2403,13 +2472,15 @@ local function setupMoreKinds()
     end
 
     lib.RegisterKind(REWARD_KIND, {
-        own = function()
+        budgetOwn = true,
+        own = function(pause)
             local out = {}
-            for q, row in pairs(lib.Store(REWARD_KIND)) do
+            for q, row in lib.ScanPairs(lib.Store(REWARD_KIND), pause) do
                 if type(q) == "number" and type(row) == "table" and type(row.own) == "table" then
                     local body = q .. "," .. ids36(sortedKeys(setOf(row.own.r))) .. "," .. ids36(sortedKeys(setOf(row.own.c)))
                     if #body < 200 then out[#out + 1] = body end
                 end
+                if pause then pause() end
             end
             return out
         end,
@@ -2556,12 +2627,14 @@ local function setupMoreKinds()
     end
 
     lib.RegisterKind(TRAINER_KIND, {
-        own = function()
+        budgetOwn = true,
+        own = function(pause)
             local out = {}
-            for npcID, row in pairs(lib.Store(TRAINER_KIND)) do
+            for npcID, row in lib.ScanPairs(lib.Store(TRAINER_KIND), pause) do
                 if type(npcID) == "number" and type(row) == "table" and type(row.own) == "table" then
                     chunks(out, npcID .. ",", sortedKeys(setOf(row.own)))
                 end
+                if pause then pause() end
             end
             return out
         end,
@@ -2622,12 +2695,14 @@ local function setupMoreKinds()
 
     lib.RegisterKind(OBJECT_KIND, {
         localized = true,
-        own = function()
+        budgetOwn = true,
+        own = function(pause)
             local out = {}
-            for id, row in pairs(lib.Store(OBJECT_KIND)) do
+            for id, row in lib.ScanPairs(lib.Store(OBJECT_KIND), pause) do
                 if type(id) == "number" and type(row) == "table" and objectName(row.own) then
                     out[#out + 1] = id .. "," .. row.own
                 end
+                if pause then pause() end
             end
             return out
         end,
@@ -2831,18 +2906,12 @@ end
 -- The players of the data channel: who gets whispers, whose are taken
 -----------------------------------------------------------------------------
 local ROSTER_EVERY = 60     -- seconds between channel list requests
-local ROSTER_AGAIN = 30     -- a whisper from a player not listed asks again after this long
-local HELD_WAIT = 30        -- such a whisper waits this long for a fresh list
-local HELD_MAX = 40
 local MAX_ROSTER = 500
 
 -- list = { { name = whisper target (as the list gives it), key = base name }, ... }
 -- inChannel[base name] = everyone listed; left[base name] = why one is not
 -- whispered ("server", "faction", "away", "noname")
 local roster = { list = {}, byKey = {}, inChannel = {}, left = {}, asked = 0 }
-local held = {}             -- whispers waiting for the list: { text, sender, t }
-local accept                -- handles a message that passed the checks (below)
-
 local RACE_FACTION = {
     Human = "Alliance", Dwarf = "Alliance", NightElf = "Alliance", Gnome = "Alliance", Draenei = "Alliance",
     Worgen = "Alliance", VoidElf = "Alliance", LightforgedDraenei = "Alliance", DarkIronDwarf = "Alliance",
@@ -2851,14 +2920,6 @@ local RACE_FACTION = {
     Nightborne = "Horde", HighmountainTauren = "Horde", MagharOrc = "Horde", ZandalariTroll = "Horde",
     Vulpera = "Horde",
 }
-
--- the name without realm or family name (to compare senders with the list)
-local function baseName(name)
-    if type(name) ~= "string" or isSecret(name) then return nil end
-    name = name:match("^[^%-]+") or name
-    name = name:match("^(%S+)") or name
-    return name ~= "" and name or nil
-end
 
 local function serverOf(guid)
     if type(guid) ~= "string" or isSecret(guid) then return nil end
@@ -2871,13 +2932,15 @@ local UNREACHABLE_FOR = { 600, 3600, math.huge }
 local unreachable = {}          -- base name -> time until left off (this session)
 local unreachableCount = {}     -- base name -> "not found" in a row (this session)
 
-local myKey, myServer, myFaction
+local myKey, myServer, myFaction, myGUID
 local function learnMe()
     if myKey then return end
-    local okN, name = pcall(UnitName, "player")
-    if okN then myKey = baseName(name) end
+    isMe("")
+    myKey = playerWithSurname or playerName
     local okG, guid = pcall(UnitGUID, "player")
-    if okG then myServer = serverOf(guid) end
+    if okG and type(guid) == "string" and not isSecret(guid) then
+        myGUID, myServer = guid, serverOf(guid)
+    end
     if UnitFactionGroup then
         local okF, faction = pcall(UnitFactionGroup, "player")
         if okF and type(faction) == "string" and not isSecret(faction) then myFaction = faction end
@@ -2892,7 +2955,9 @@ local function member(name, guid)
     learnMe()
     local key = baseName(name)
     if not key then return nil end
-    if key == myKey then return nil, "me", key end
+    if key == myKey or (myGUID and type(guid) == "string" and not isSecret(guid) and guid == myGUID) then
+        return nil, "me", key
+    end
     -- whispered a moment ago and not found: left out for a while
     if (unreachable[key] or 0) > clock() then return nil, "away", key end
     local faction
@@ -2919,17 +2984,26 @@ local function removeMember(key)
     roster.list = list
 end
 
--- whispers are taken from everyone on the channel's list, also from those
--- this character does not whisper (another server or faction, not found a
--- moment ago: a whisper from them shows they are there)
-local function inRoster(sender)
-    local key = baseName(sender)
-    return key ~= nil and (roster.byKey[key] ~= nil or roster.inChannel[key] ~= nil)
-end
-
-local function channelNumber()
+local function channelNumber(name)
+    local channelName = name or sharedChannel.name
+    -- A name lookup can see a pending request before the channel is actually joined.
+    if type(GetChannelList) == "function" then
+        local channels = { pcall(GetChannelList) }
+        if channels[1] then
+            local wanted = channelName:lower()
+            for i = 2, #channels, 3 do
+                local id, name, disabled = channels[i], channels[i + 1], channels[i + 2]
+                if type(name) == "string" and not isSecret(name) and name:lower() == wanted
+                    and type(id) == "number" and not isSecret(id) and id > 0
+                    and not isSecret(disabled) and not disabled then
+                    return id
+                end
+            end
+            return nil
+        end
+    end
     if not GetChannelName then return nil end
-    local ok, id = pcall(GetChannelName, CHANNEL_NAME)
+    local ok, id = pcall(GetChannelName, channelName)
     return ok and type(id) == "number" and not isSecret(id) and id > 0 and id or nil
 end
 
@@ -2940,7 +3014,7 @@ local function displayRow()
     if not number then return nil, nil, "not joined" end
     local okN, n = pcall(GetNumDisplayChannels)
     if not okN or type(n) ~= "number" or isSecret(n) then return nil, nil, "no list" end
-    local wanted = CHANNEL_NAME:lower()
+    local wanted = sharedChannel.name:lower()
     for i = 1, min(n, 100) do
         local ok, name, header, _, num, count = pcall(GetChannelDisplayInfo, i)
         if ok and not isSecret(header) and not header then
@@ -2999,8 +3073,7 @@ local function readRoster()
                 left[key] = why
             end
         elseif ok and not secret and n and (name == nil or name == "") then
-            -- a row the game has no name for yet: the name from its GUID (it
-            -- has no family name, so it only lets the player's whispers in)
+            -- The name from the GUID is only a hint while this row loads.
             local key
             if type(guid) == "string" and not isSecret(guid) and GetPlayerInfoByGUID then
                 local okInfo, _, _, _, _, _, guidName = pcall(GetPlayerInfoByGUID, guid)
@@ -3018,26 +3091,10 @@ local function readRoster()
     if raw == 0 then roster.why = "empty" return false end
     -- more names than the channel has: the game gave another channel's list
     if count and raw > count + 5 then roster.why = "other list" return false end
-    -- (two players of the same first name: one is whispered)
     for key in pairs(byKey) do left[key] = nil end
     roster.list, roster.byKey, roster.raw, roster.at, roster.why = list, byKey, raw, clock(), nil
     roster.inChannel, roster.left = inChannel, left
     return true
-end
-
--- whispers held for a fresher list: taken once the sender is listed
-local function releaseHeld()
-    if #held == 0 then return end
-    local t = clock()
-    local waiting = held
-    held = {}
-    for _, h in ipairs(waiting) do
-        if inRoster(h.sender) then
-            pcall(accept, h.text, "WHISPER", h.sender)
-        elseif t - h.t < HELD_WAIT then
-            held[#held + 1] = h
-        end
-    end
 end
 
 -- The channel row chosen before a list request: chosen again once the list is in.
@@ -3088,7 +3145,7 @@ local function requestRoster()
         pcall(SetSelectedDisplayChannel, display)
     end
     if not asked then
-        if readRoster() then releaseHeld() end
+        readRoster()
     elseif C_Timer and C_Timer.After then
         -- the list is on its way (read on CHANNEL_ROSTER_UPDATE; until then the
         -- game holds none); read once more later in case no update comes, then
@@ -3096,8 +3153,7 @@ local function requestRoster()
         local askedAt = roster.asked
         C_Timer.After(5, function()
             if not roster.at or roster.at < askedAt then
-                local ok, got = pcall(readRoster)
-                if ok and got then pcall(releaseHeld) end
+                pcall(readRoster)
             end
             pcall(restoreSelection)
         end)
@@ -3112,7 +3168,7 @@ function lib.RosterKeys()
 end
 
 local function onChannelMember(joined, name, channelName, guid)
-    if type(channelName) ~= "string" or isSecret(channelName) or channelName:lower() ~= CHANNEL_NAME:lower() then return end
+    if type(channelName) ~= "string" or isSecret(channelName) or channelName:lower() ~= sharedChannel.name:lower() then return end
     -- a player who (re)joined the channel is online again: whispers may reach them
     if joined then
         local key = baseName(name)
@@ -3134,8 +3190,6 @@ local function onChannelMember(joined, name, channelName, guid)
     elseif not m and not roster.byKey[key] then
         roster.left[key] = why
     end
-    -- whispers held for this player can be taken now
-    releaseHeld()
 end
 
 -----------------------------------------------------------------------------
@@ -3205,6 +3259,14 @@ local function setupActivity()
         local key = baseName(name)
         if not key then return nil end
         local p = log.people[key]
+        if type(p) ~= "table" then
+            local formerKey = key:match("^(%S+)%s")
+            local former = formerKey and log.people[formerKey]
+            if type(former) == "table" and baseName(former.name) == key then
+                log.people[formerKey], log.people[key] = nil, former
+                p = former
+            end
+        end
         if type(p) ~= "table" then
             p = { name = shown(name), first = now() }
             log.people[key] = p
@@ -3301,15 +3363,6 @@ local function setupActivity()
         log.at = t
     end
 
-    -- a whisper from a player not (yet) on the channel list
-    function activity.held(sender)
-        local p = person(data(), sender)
-        if p then
-            p.held = (p.held or 0) + 1
-            p.last = now()
-        end
-    end
-
     -- a whisper to this player found no such player
     function activity.notFound(name)
         local p = person(data(), name)
@@ -3333,25 +3386,6 @@ local function setupActivity()
 end
 setupActivity()
 end
-
-local function countWay(field, hash)
-    local stats = lib.stats
-    local w = stats[field]
-    if type(w) ~= "table" then
-        w = { players = 0, seen = {} }
-        stats[field] = w
-    end
-    if not w.seen[hash] then
-        w.seen[hash] = true
-        w.players = w.players + 1
-    end
-end
-
--- Delivery check (/ezshare ping [name]): an addon whisper to this character or
--- to another player; players with this version answer. Format 0 is ignored by
--- every copy as a record.
-local PING, PONG = "0P|ping", "0Q|pong"
-local pongAt = {}       -- sender -> time answered (one answer per 10 seconds)
 
 local function whisperRaw(text, target)
     if not (C_ChatInfo and C_ChatInfo.SendAddonMessage) then return false, "no api" end
@@ -3401,113 +3435,25 @@ function lib.OnAddonMessage(prefix, text, channel, sender)
         lib.OnPing(text, sender)
         return
     end
-    -- hello, ask and numbered records (see "Messages: sending")
-    if text:find("^3[HRY]|") then
-        if not isMe(sender) and lib.SyncMessage then lib.SyncMessage(text, channel, sender) end
-        return
+    -- Only numbered sync messages are accepted. Record types inside them still
+    -- use their own versions, independent of the sync protocol.
+    if text:find("^[34][HRY]|") and not isMe(sender) and lib.SyncMessage then
+        lib.SyncMessage(text, channel, sender)
     end
-    if isMe(sender) or not text:find("^%d%u|.") then return end
-    if channel == "WHISPER" then
-        -- whispers are taken only from the players of the data channel
-        if not lib.UsesChannel() then return end
-        if not inRoster(sender) then
-            countWay("unlisted", senderHash(sender))
-            if activity.held then pcall(activity.held, sender) end
-            if #held < HELD_MAX then held[#held + 1] = { text = text, sender = sender, t = clock() } end
-            if clock() - (roster.asked or 0) >= ROSTER_AGAIN then requestRoster() end
-            return
-        end
-    end
-    accept(text, channel, sender)
-end
-
-accept = function(text, channel, sender)
-    local version, kind, payload = text:match("^(%d)(%u)|(.+)$")
-    if not kind or not payload then return end
-    -- the old form from a newer copy (for older copies around): its records
-    -- come numbered as well, so this one passes it by (";~13", with names
-    -- ";koKR,~13")
-    if payload:find(";~%d+$") or payload:find(";%a%a%u%u,~%d+$") then
-        if lib.SyncNewerPeer then lib.SyncNewerPeer(sender, channel) end
-        return
-    end
-    -- a player whose whisper came in can be whispered again (a channel message
-    -- only shows that they are in the channel, not that a whisper reaches them)
-    local fromKey = baseName(sender)
-    if channel == "WHISPER" and fromKey and unreachableCount[fromKey] then
-        unreachableCount[fromKey] = nil; unreachable[fromKey] = nil
-    end
-    if not ((version == "1" and V1_KINDS[kind]) or (version == "2" and (V2_KINDS[kind] or lib.kinds[kind]))) then return end
-    -- an older copy: its player gets the records it lacks in the old form too
-    if lib.SyncOldPeer then lib.SyncOldPeer(sender, channel) end
-    local hash = senderHash(sender)
-    local stats = lib.stats
-    if not stats.senders[hash] then
-        stats.senders[hash] = true
-        stats.players = stats.players + 1
-    end
-    -- which way the players reached us (channel, guild, party...)
-    local way = type(channel) == "string" and channel or "?"
-    stats.via = stats.via or {}
-    local w = stats.via[way] or { players = 0, seen = {} }
-    stats.via[way] = w
-    if not w.seen[hash] then w.seen[hash] = true; w.players = w.players + 1 end
-    local needed = GROUP_CHANNELS[channel] and CONFIRM_GROUP or CONFIRM_PUBLIC
-    local loc = locale()
-    local localized = kind == "D" or kind == "O" or (lib.kinds[kind] and lib.kinds[kind].localized)
-    -- for the activity log: records in it, how many stored something (and
-    -- which), how many wait for more players, how many in another language
-    local total, taken, used, waiting, lang, limited = 0, 0, 0, 0, 0, false
-    local newBodies
-    for body in payload:gmatch("[^;]+") do
-        total = total + 1
-        if not limited and not allow(hash, 1) then limited = true end
-        if not limited then
-            taken = taken + 1
-            stats.received = stats.received + 1
-            local before, pendBefore = activity.seq, activity.pend
-            local otherLang = false
-            if localized then
-                -- item names: only from players with the same client language
-                local l, rest = body:match("^(%a%a%u%u),(.+)$")
-                if l == loc then receive(kind, rest, hash, needed) else lang = lang + 1; otherLang = true end
-            else
-                receive(kind, body, hash, needed)
-            end
-            if activity.seq > before then
-                used = used + 1
-                newBodies = newBodies or {}
-                newBodies[#newBodies + 1] = body
-            elseif activity.pend > pendBefore then
-                waiting = waiting + 1
-            end
-            if lib.devJournal then
-                pcall(lib.devJournal, sender, way, kind, body, (activity.seq > before and "new")
-                    or (activity.pend > pendBefore and "wait") or (otherLang and "lang") or "known")
-            end
-        elseif lib.devJournal then
-            pcall(lib.devJournal, sender, way, kind, body, "cut")
-        end
-    end
-    if activity.received then
-        pcall(activity.received, sender, way, kind,
-            { n = total, taken = taken, new = used, wait = waiting, lang = lang }, payload, newBodies)
-    end
-    flushChanged()
 end
 
 -----------------------------------------------------------------------------
 -- Messages: sending. This character's own records are numbered in the order
 -- they were found (its log, named by a random ID), so a player who has them
 -- up to some number gets only the ones after it:
---   3H|log,last,version|addons  hello: "my records go up to <last>", with the
+--   4H|log,last,version|addons  hello: "my records go up to <last>", with the
 --                               sharing version and the EzWoW addons loaded
 --                               ("MF2.0.30,QU1.0.21"); channel, guild and
 --                               party, soon after login, then every 15 minutes
---   3R|log,have                 ask the log's owner for the records after
+--   4R|log,have                 ask the log's owner for the records after
 --                               <have> (a whisper; the channel when whispers
 --                               can't reach that player)
---   3Y|log,from,to|records      the records numbered <from>..<to>, in order:
+--   4Y|log,from,to|records      the records numbered <from>..<to>, in order:
 --                               "1E<body>;2L<body>;..." (numbers of records
 --                               that changed or went are left out). The answer
 --                               to an ask, or the records found now (channel,
@@ -3517,22 +3463,8 @@ end
 -- records went over the receive limit. Every 7 to 14 days a log is taken from
 -- the start again: votes of different players for the same fact meet again,
 -- and records lost here come back.
--- Copies up to version 12 send their records again and again and don't know
--- these messages. Their records are taken as before, and while such players
--- are around, the records they did not have yet go out in the old form too
--- (one sweep for all of them, on the ways they were heard on), ending in
--- ";~13" so that newer copies pass them by.
 -----------------------------------------------------------------------------
 local channelReady = false
-local BASE_ORDER = { "E", "S", "V", "I", "O", "D", "R", "L", "G" }
-
-local function kindOrder()
-    local order = {}
-    for _, k in ipairs(BASE_ORDER) do order[#order + 1] = k end
-    for code in pairs(lib.kinds) do order[#order + 1] = code end
-    return order
-end
-
 local function targets()
     local list = {}
     if IsInGuild and IsInGuild() then list[#list + 1] = { "GUILD" } end
@@ -3546,10 +3478,11 @@ end
 
 -- this character's records: { kind, version, key, body }; the key stays the
 -- same while the record does (a sighting: its creature and when it was seen)
-local function collect()
+local function collect(pause)
     local loc = locale()
     local out = {}
-    for _, rec in ipairs(ownRecords()) do
+    for _, rec in ipairs(ownRecords(pause)) do
+        if pause then pause() end
         local kind, body, version = rec[1], rec[2], rec[3]
         if kind == "D" or kind == "O" or (lib.kinds[kind] and lib.kinds[kind].localized) then body = loc .. "," .. body end
         local key = kind .. ";" .. (kind == "R" and (body:match("^(%d+),") .. ":" .. tostring(rec[4])) or body)
@@ -3577,23 +3510,20 @@ end
 local sync = {}
 local sendTick
 do
-    local V = "3"
+    local V, PREVIOUS = "4", "3"
+    local MIN_NUMBERED, WIRE_FOUR_VERSION = 13, 28
     local HELLO_FIRST, HELLO_EVERY = 30, 15 * 60
     -- answers: by whisper 4 s apart for one player; when three or more players
     -- (or one whispers can't reach) wait, on the channel 4 s apart for all of
     -- them at once; at most SERVE_MAX players, SESSION_MAX messages a session
     local SERVE_GAP, SERVE_CHANNEL_GAP, SERVE_MAX, SHARED_FROM, SESSION_MAX = 4, 4, 30, 3, 4000
-    local ASK_MAX, ASK_STALL, ASK_TRIES = 2, 90, 3
+    local ASK_MAX, ASK_STALL, ASK_TRIES, ASK_PAUSE = 2, 90, 3, 5 * 60
     local NUMBER_MAX = 10000000     -- larger numbers in a message: not taken
     -- logs kept (the one heard from longest ago makes room) and logs waiting to be
     -- asked: bounded, so made-up hellos can't fill the saved data
     local PEERS_MAX, QUEUE_MAX = 600, 50
     local REFRESH_MIN, REFRESH_SPAN = 7 * 86400, 7 * 86400
-    local PEER_KEEP, OLD_KEEP, OLD_AROUND, CHECK_EVERY = 90 * 86400, 30 * 86400, 30 * 60, 30
-    -- an older copy can't tell what it missed (a loading screen, a lost message):
-    -- it gets everything again once this long after the last whole sweep
-    local OLD_AGAIN = 3 * 3600
-    local MARK = ";~" .. LIB_VERSION
+    local PEER_KEEP, CHECK_EVERY = 90 * 86400, 30
 
     -- addon folder (without "EzWoW-") -> its two letters in the hello
     local CODES = {
@@ -3605,11 +3535,10 @@ do
     sync.CODES = CODES
 
     -- this session: online[base name] = { name, at, group = heard by party, raid or
-    -- guild, newer = a hello came }; asking[log] = { progress, tries, way };
-    -- queue[log] = { at, tries }; serve[sender] = { name, key, from, next, channel,
-    -- fails, sent }; olds[base name] = { at, way } (older copies heard lately);
-    -- sweep = the old-form round; served = answer messages sent this session
-    local S = { online = {}, asking = {}, queue = {}, gaveUp = {}, serve = {}, olds = {}, checkAt = 0, served = 0 }
+    -- guild }; asking[log] = { progress, tries, way }; queue[log] = { at, tries };
+    -- serve[sender] = pending answer, compat[route] = last time protocol 3 is needed.
+    local S = { online = {}, asking = {}, queue = {}, askAgain = {}, serve = {}, compat = {}, compatHello = {},
+        checkAt = 0, served = 0 }
     -- recs[number] = record, order = the numbers in order, seqOf[record key] = number
     local L = { seqOf = {}, recs = {}, order = {}, count = 0 }
     sync.S, sync.L = S, L
@@ -3621,8 +3550,7 @@ do
 
     -- the saved part (with the shared data): id = log ID, last = its last number,
     -- seq[record hash] = number, peers[log ID] = { h = have, l = their last,
-    -- n = name, t = heard, r = take from the start again at }, old[base name] =
-    -- { s = sent in the old form up to, t = heard, n = name }
+    -- n = name, t = heard, r = take from the start again at, wire = protocol }
     local function D()
         local d = lib.Data()
         local s = d.sync
@@ -3632,7 +3560,6 @@ do
         end
         if type(s.seq) ~= "table" then s.seq = {} end
         if type(s.peers) ~= "table" then s.peers = {} end
-        if type(s.old) ~= "table" then s.old = {} end
         if type(s.id) ~= "string" or not s.id:match("^%w+$") or #s.id < 6 or #s.id > 12 then
             local a, b = b36(rand(0, 1679615)), b36(rand(0, 1679615))
             s.id = string.rep("0", 4 - #a) .. a .. string.rep("0", 4 - #b) .. b
@@ -3655,45 +3582,55 @@ do
     end
 
     -- this character's records with their numbers; a new record takes the next one
-    function sync.number()
+    function sync.number(pause)
         local s = D()
-        local list = collect()
-        local recs, first, grew = {}, not L.numbered, false
-        local hashes = first and {} or nil
-        for _, rec in ipairs(list) do
-            local n = L.seqOf[rec.key]
+        local originalLast, originalId, generation = s.last, s.id, lib.savedGeneration
+        local last = originalLast
+        local first = not L.numbered
+        local recs, keys, hashes, count, orderChanged = {}, {}, {}, 0, first
+        for _, rec in ipairs(collect(pause)) do
+            pause()
+            local n = keys[rec.key] or L.seqOf[rec.key]
             if not n then
                 local h = hashOf(rec.key)
-                n = tonumber(s.seq[h])
+                n = hashes[h] or tonumber(s.seq[h])
                 if not n then
-                    s.last = s.last + 1
-                    n = s.last
-                    s.seq[h] = n
+                    last = last + 1
+                    n = last
+                    hashes[h] = n
                 end
-                L.seqOf[rec.key] = n
-                grew = true
-                if hashes then hashes[h] = true end
+                keys[rec.key] = n
+                if first then hashes[h] = n end
             end
-            if not recs[n] then recs[n] = rec end
-        end
-        if first then
-            -- the numbers of records that are gone are let go
-            for h in pairs(s.seq) do
-                if not hashes[h] then s.seq[h] = nil end
+            if not recs[n] then
+                recs[n] = rec
+                count = count + 1
+                if not L.recs[n] then orderChanged = true end
             end
-            L.numbered = true
-            -- records numbered from now on go to everyone at once
-            L.fresh = s.last + 1
         end
-        local count = 0
-        for _ in pairs(recs) do count = count + 1 end
-        if grew or count ~= L.count then
-            local order = {}
-            for n in pairs(recs) do order[#order + 1] = n end
+        local order = L.order
+        if orderChanged or count ~= L.count then
+            order = {}
+            for n in pairs(recs) do
+                order[#order + 1] = n
+                pause()
+            end
             table.sort(order)
-            L.order = order
         end
-        L.recs, L.count = recs, count
+        if generation ~= lib.savedGeneration or s ~= lib.Data().sync or s.id ~= originalId or s.last ~= originalLast then
+            return false
+        end
+        -- ServeTick can use the previous complete index while this job yields.
+        -- Publish the new numbers, records and order together.
+        if first then
+            s.seq, L.seqOf = hashes, keys
+            L.numbered, L.fresh = true, last + 1
+        else
+            for h, n in pairs(hashes) do s.seq[h] = n end
+            for key, n in pairs(keys) do L.seqOf[key] = n end
+        end
+        s.last, L.recs, L.count, L.order = last, recs, count, order
+        return true
     end
 
     -- the place in the order of the first number >= from
@@ -3709,10 +3646,10 @@ do
 
     -- one message of the records numbered from <from> on: message, last number
     -- in it, records in it, the records as text; nil when nothing is left
-    local function pack(from)
+    local function pack(from, wire)
         local s = D()
         if from > s.last then return nil end
-        local head = V .. "Y|" .. s.id .. "," .. b36(from) .. ","
+        local head = (wire or V) .. "Y|" .. s.id .. "," .. b36(from) .. ","
         local room = MAX_MSG - #head - 8
         local parts, size, to = {}, 0, from - 1
         local order, i = L.order, firstIndex(from)
@@ -3763,7 +3700,7 @@ do
     end
 
     -- a player heard from this session
-    local function seen(sender, way, newer)
+    local function seen(sender, way)
         local key = baseName(sender)
         if not key then return nil end
         local o = S.online[key]
@@ -3773,11 +3710,7 @@ do
         end
         o.name, o.at = sender, clock()
         if GROUP_CHANNELS[way] then o.group = true end
-        if newer then
-            o.newer = true
-            S.olds[key] = nil
-        end
-        return key, o
+        return key
     end
 
     local function refreshAt() return now() + REFRESH_MIN + rand(0, REFRESH_SPAN) end
@@ -3785,6 +3718,7 @@ do
     -- a log no longer kept: its notes of records passed by go too
     function sync.forgetLog(s, id)
         s.peers[id] = nil
+        S.asking[id], S.queue[id], S.askAgain[id] = nil, nil, nil
         if type(s.skipped) == "table" then
             for _, logs in pairs(s.skipped) do
                 if type(logs) == "table" then logs[id] = nil end
@@ -3816,21 +3750,32 @@ do
     local function want(id)
         local p = D().peers[id]
         if type(p) ~= "table" or (tonumber(p.h) or 0) >= (tonumber(p.l) or 0) then return end
-        if S.asking[id] or S.queue[id] or S.gaveUp[id] then return end
+        local t = clock()
+        if S.asking[id] or S.queue[id] or (S.askAgain[id] or 0) > t then return end
         local n = 0
         for _ in pairs(S.queue) do n = n + 1 end
         if n >= QUEUE_MAX then return end   -- (asked for later: the check comes every half minute)
-        S.queue[id] = { at = clock() + rand(2, 15), tries = 0 }
+        S.askAgain[id] = nil
+        S.queue[id] = { at = t + rand(2, 15), tries = 0 }
     end
 
     ---------------------------------------------------------------- receiving
     function sync.hello(text, way, sender)
-        local id, last, ver, addons = text:match("^3H|(%w+),(%w+),(%d+)|?([%w%.%-,]*)$")
+        local wire, id, last, ver, addons = text:match("^([34])H|(%w+),(%w+),(%d+)|?([%w%.%-,]*)$")
         last = id and tonumber(last, 36)
-        if not last or last > NUMBER_MAX or #id < 6 or #id > 12 or id == D().id then return end
-        seen(sender, way, true)
+        local version = tonumber(ver)
+        if not version or version < MIN_NUMBERED or not last or last > NUMBER_MAX or #id < 6 or #id > 12
+            or id == D().id then return end
+        if not seen(sender, way) then return end
         if activity.version then pcall(activity.version, sender, ver, addons) end
         local p = peer(id, sender)
+        -- A protocol 4 client may also advertise itself to protocol 3 peers.
+        p.wire = (wire == V or version >= WIRE_FOUR_VERSION) and V or PREVIOUS
+        if p.wire == PREVIOUS then
+            local t = clock()
+            if (S.compat[way] or 0) <= t then S.compatHello[way] = true end
+            S.compat[way] = t + 2 * HELLO_EVERY
+        end
         -- (a smaller number than before: the owner's data went back; take the rest again)
         if last < p.h then p.h = last end
         p.l = last
@@ -3840,7 +3785,7 @@ do
 
     -- someone asks for this character's records (only the log's owner answers)
     function sync.ask(text, way, sender)
-        local id, have = text:match("^3R|(%w+),(%w+)$")
+        local wire, id, have = text:match("^([34])R|(%w+),(%w+)$")
         have = id and tonumber(have, 36)
         local s = D()
         if not have or id ~= s.id or have < 0 or have >= s.last then return end
@@ -3859,25 +3804,24 @@ do
             q = { next = 0, sent = 0 }
             S.serve[sender] = q
         end
-        q.name, q.key, q.from, q.channel, q.fails = sender, key, have + 1, way == "CHANNEL", 0
+        q.name, q.key, q.from, q.wire, q.channel, q.fails = sender, key, have + 1, wire, way == "CHANNEL", 0
         lib.stats.askedBy = (lib.stats.askedBy or 0) + 1
     end
 
     -- numbered records: taken like any records, then the log moves on
     function sync.data(text, way, sender)
-        local id, from, to, payload = text:match("^3Y|(%w+),(%w+),(%w+)|(.*)$")
+        local wire, id, from, to, payload = text:match("^([34])Y|(%w+),(%w+),(%w+)|(.*)$")
         from, to = id and tonumber(from, 36), id and tonumber(to, 36)
         if not (from and to) or from < 1 or to < from - 1 or to > NUMBER_MAX or #id < 6 or #id > 12
             or id == D().id then return end
         -- by whisper only as the answer to an ask
         if way == "WHISPER" and not (S.asking[id] or S.queue[id]) then return end
-        local key = seen(sender, way, true)
+        local key = seen(sender, way)
+        if not key then return end
         if activity.version then pcall(activity.version, sender, "13+", nil, true) end
         local p = peer(id, sender)
+        if wire == V or not p.wire then p.wire = wire end
         if to > p.l then p.l = to end
-        -- the owner is answering (on the channel maybe for others first): no new ask
-        local a = S.asking[id]
-        if a then a.progress = clock() end
         if to <= p.h then
             if p.h >= p.l then S.asking[id], S.queue[id] = nil, nil end
             return
@@ -3971,42 +3915,25 @@ do
                 end
             end
             p.h = to
+            local a = S.asking[id]
+            if a then a.progress = clock() end
         end
         if p.h >= p.l then S.asking[id], S.queue[id] = nil, nil end
         flushChanged()
     end
 
     function lib.SyncMessage(text, way, sender)
-        if not lib.IsEnabled() or type(text) ~= "string" then return end
-        local t = text:sub(1, 2)
-        if t == "3H" then
+        if not lib.IsEnabled() or type(text) ~= "string"
+            or not (GROUP_CHANNELS[way] or way == "CHANNEL" or way == "WHISPER") then return end
+        local wire, t = text:sub(1, 1), text:sub(2, 2)
+        if wire ~= V and wire ~= PREVIOUS then return end
+        if t == "H" then
             if way ~= "WHISPER" then sync.hello(text, way, sender) end
-        elseif t == "3R" then
+        elseif t == "R" then
             sync.ask(text, way, sender)
-        elseif t == "3Y" then
+        elseif t == "Y" then
             sync.data(text, way, sender)
         end
-    end
-
-    -- an older copy's records came: its player is around (and gets the records
-    -- it lacks in the old form)
-    function lib.SyncOldPeer(sender, way)
-        local key, o = seen(sender, way)
-        if not key or o.newer then return end
-        S.olds[key] = { at = clock(), way = (way == "WHISPER" or not way) and "CHANNEL" or way }
-        local s = D()
-        local r = s.old[key]
-        if type(r) ~= "table" then
-            r = { s = 0 }
-            s.old[key] = r
-        end
-        r.t, r.n = now(), sender
-        if activity.version then pcall(activity.version, sender, "12", nil, true) end
-    end
-
-    -- the old form from a newer copy: that player has the numbered records
-    function lib.SyncNewerPeer(sender, way)
-        seen(sender, way, true)
     end
 
     -- a whisper found no such player: no more answers or asks to them for now
@@ -4058,9 +3985,6 @@ do
                 if key and (S.online[key] or roster.inChannel[key]) then want(id) end
             end
         end
-        for key, o in pairs(s.old) do
-            if type(o) ~= "table" or n - (tonumber(o.t) or 0) > OLD_KEEP then s.old[key] = nil end
-        end
     end
 
     local function askTick(t)
@@ -4075,10 +3999,10 @@ do
             if done(p) then
                 S.asking[id] = nil
             elseif t - a.progress > ASK_STALL then
-                -- no answer for a while: asked again a few times, then left for this session
+                -- Pause requests to this peer after repeated stalls.
                 S.asking[id] = nil
                 if a.tries + 1 >= ASK_TRIES then
-                    S.gaveUp[id] = true
+                    S.askAgain[id] = t + ASK_PAUSE
                 else
                     S.queue[id] = { at = t + 5, tries = a.tries + 1 }
                 end
@@ -4101,9 +4025,12 @@ do
         if how == "CHANNEL" then target = channelNumber() elseif how then target = p.n end
         if not target then return end
         if how == "WHISPER" then recentWhisper[p.n] = t end
-        if sendOne(V .. "R|" .. best .. "," .. b36(tonumber(p.h) or 0), how, target, nil, true) then
+        local wire = p.wire == V and V or PREVIOUS
+        if sendOne(wire .. "R|" .. best .. "," .. b36(tonumber(p.h) or 0), how, target, nil, true) then
             S.asking[best] = { progress = t, tries = q.tries, way = how }
             lib.stats.asks = (lib.stats.asks or 0) + 1
+        elseif q.tries + 1 >= ASK_TRIES then
+            S.askAgain[best] = t + ASK_PAUSE
         else
             S.queue[best] = { at = t + 30, tries = q.tries + 1 }
         end
@@ -4119,7 +4046,7 @@ do
         local s = D()
         if S.served >= SESSION_MAX then return end
         local chan = channelReady and lib.UsesChannel() and channelNumber()
-        local onChannel, far, low = 0, false, nil
+        local onChannel, far, low, sharedWire = 0, false, nil, V
         for sender, q in pairs(S.serve) do
             if q.from > s.last or (q.channel and not chan) then
                 S.serve[sender] = nil
@@ -4128,16 +4055,17 @@ do
                 if q.onChan then
                     onChannel = onChannel + 1
                     if q.channel then far = true end
+                    if q.wire == PREVIOUS then sharedWire = PREVIOUS end
                     if not low or q.from < low then low = q.from end
                 end
             end
         end
         local shared = chan and (far or onChannel >= SHARED_FROM)
         if shared and t >= (S.chanNext or 0) then
-            local msg, to, _, text = pack(low)
+            local msg, to, _, text = pack(low, sharedWire)
             if msg then
                 local ok, why = sendOne(msg, "CHANNEL", chan, nil, true)
-                if activity.sent and text ~= "" then pcall(activity.sent, "CHANNEL", nil, V .. "Y|" .. text, ok, why, 0) end
+                if activity.sent and text ~= "" then pcall(activity.sent, "CHANNEL", nil, sharedWire .. "Y|" .. text, ok, why, 0) end
                 if ok then
                     S.served = S.served + 1
                     lib.stats.sent = lib.stats.sent + 1
@@ -4164,7 +4092,7 @@ do
             S.serve[pickKey] = nil
             return
         end
-        local msg, to, _, text = pack(pick.from)
+        local msg, to, _, text = pack(pick.from, pick.wire)
         if not msg then
             S.serve[pickKey] = nil
             return
@@ -4172,7 +4100,7 @@ do
         recentWhisper[pick.name] = t
         local ok, why = sendOne(msg, "WHISPER", pick.name, nil, true)
         if activity.sent and text ~= "" then
-            pcall(activity.sent, "WHISPER", pick.name, V .. "Y|" .. text, ok, why, 0)
+            pcall(activity.sent, "WHISPER", pick.name, pick.wire .. "Y|" .. text, ok, why, 0)
         end
         if ok then
             S.served = S.served + 1
@@ -4202,81 +4130,6 @@ do
         serveTick(t)
     end
 
-    ---------------------------------------------------------------- older copies
-    -- the next old-form message of the sweep: kind by kind, the records numbered
-    -- after <from> up to <upto>
-    local function sweepMessage(sw)
-        while sw.ki <= #sw.kinds do
-            local kind = sw.kinds[sw.ki]
-            local order, i = L.order, firstIndex(sw.pos + 1)
-            local parts, size, head, done = {}, 0, nil, true
-            -- records with names carry the client language: so does the mark, or an
-            -- older copy counts it as a record in another language
-            local localized = kind == "D" or kind == "O" or (lib.kinds[kind] and lib.kinds[kind].localized)
-            local mark = localized and (";" .. locale() .. "," .. MARK:sub(2)) or MARK
-            while i <= #order and order[i] <= sw.upto do
-                local rec = L.recs[order[i]]
-                if rec.kind == kind then
-                    head = head or (rec.version .. kind .. "|")
-                    if size + #rec.body + 1 > MAX_MSG - #head - #mark then
-                        done = false
-                        break
-                    end
-                    parts[#parts + 1] = rec.body
-                    size = size + #rec.body + 1
-                    sw.pos = order[i]
-                end
-                i = i + 1
-            end
-            if done then
-                sw.ki, sw.pos = sw.ki + 1, sw.from
-            end
-            if #parts > 0 then return head .. concat(parts, ";") .. mark, kind, concat(parts, ";") end
-        end
-        return nil
-    end
-
-    -- older copies heard from lately: the records none of them had yet, once
-    local function oldTick()
-        local s = D()
-        local t = clock()
-        local start, ways = nil, {}
-        for key, o in pairs(S.olds) do
-            if t - o.at > OLD_AROUND then
-                S.olds[key] = nil
-            else
-                local r = s.old[key]
-                local from = type(r) == "table" and tonumber(r.s) or 0
-                if type(r) == "table" and now() - (tonumber(r.at) or 0) > OLD_AGAIN then from = 0 end
-                if not start or from < start then start = from end
-                ways[o.way] = true
-            end
-        end
-        if not start then
-            S.sweep = nil
-            return nil
-        end
-        local sw = S.sweep
-        if not sw then
-            if start >= s.last then return nil end
-            sw = { from = start, upto = s.last, kinds = kindOrder(), ki = 1, pos = start, ways = ways, keys = {} }
-            for key in pairs(S.olds) do sw.keys[key] = true end
-            S.sweep = sw
-        end
-        local msg, kind, text = sweepMessage(sw)
-        if msg then return msg, sw.ways, kind, text end
-        -- done: everyone around then has these now
-        for key in pairs(sw.keys) do
-            local r = s.old[key]
-            if type(r) == "table" then
-                -- a whole sweep (from the start) starts the wait for the next one
-                if sw.from == 0 then r.s, r.at = sw.upto, now() else r.s = max(tonumber(r.s) or 0, sw.upto) end
-            end
-        end
-        S.sweep = nil
-        return nil
-    end
-
     ---------------------------------------------------------------- every 8 seconds
     -- where messages for everyone go: the data channel, the guild, the party or raid
     local function waysNow(useChannel)
@@ -4287,57 +4140,99 @@ do
         return list
     end
 
-    -- one kind of message a tick: the hello, then records found now, then the
-    -- sweep for older copies
-    sendTick = function()
+    local function compatible(way, t)
+        return (S.compat[way] or 0) > t
+    end
+
+    local function announce(list, t)
+        local all = t >= S.helloAt
+        local group = S.groupHelloAt and t >= S.groupHelloAt
+        if not all and not group and not next(S.compatHello) then return false end
+        local msg = helloText()
+        local oldMsg = PREVIOUS .. msg:sub(2)
+        local attempted, sent = false, false
+        for _, w in ipairs(list) do
+            local way = w[1]
+            local regular = all or (group and (way == "PARTY" or way == "RAID"))
+            if regular then
+                attempted = true
+                sent = sendOne(msg, way, w[2], nil, true) or sent
+            end
+            if (regular or S.compatHello[way]) and compatible(way, t) then
+                attempted = true
+                sent = sendOne(oldMsg, way, w[2], nil, true) or sent
+            end
+        end
+        S.compatHello = {}
+        if all then S.helloAt = t + (sent and HELLO_EVERY or HELLO_FIRST) end
+        if group then S.groupHelloAt = nil end
+        if sent then lib.stats.sentHellos = (lib.stats.sentHellos or 0) + 1 end
+        return attempted
+    end
+
+    local function sendFresh(list, t)
+        local log = D()
+        local batch = S.freshBatch
+        if batch and (batch.id ~= log.id or batch.to > log.last) then
+            S.freshBatch, batch = nil, nil
+        end
+        if not batch then
+            local msg, to, n, body = pack(L.fresh)
+            if not msg then return end
+            if n == 0 then L.fresh = to + 1; return end
+            batch = { id = log.id, msg = msg, to = to, n = n, body = body, sent = {}, tries = 0 }
+            S.freshBatch = batch
+        end
+
+        local okAny, failed = false, false
+        for _, w in ipairs(list) do
+            local way = w[1]
+            if not batch.sent[way] then
+                local wire = compatible(way, t) and PREVIOUS or V
+                local msg = wire == V and batch.msg or wire .. batch.msg:sub(2)
+                local ok, why = sendOne(msg, way, w[2], nil, true)
+                if activity.sent then pcall(activity.sent, way, nil, wire .. "Y|" .. batch.body, ok, why, batch.n) end
+                if ok then
+                    okAny, batch.sent[way] = true, true
+                else
+                    failed = true
+                end
+            end
+        end
+        if okAny and not batch.counted then
+            lib.stats.sent = lib.stats.sent + 1
+            batch.counted = true
+        end
+        if failed then
+            batch.tries = batch.tries + 1
+            if batch.tries < ASK_TRIES then return okAny and "new sent" or "new failed" end
+            -- Peers can still request these numbered records after an earlier hello.
+            S.helloAt = min(S.helloAt, t + SEND_EVERY)
+        elseif batch.to >= log.last then
+            -- API success cannot tell us if the final batch reached every peer.
+            S.helloAt = min(S.helloAt, t + HELLO_FIRST)
+        end
+        L.fresh, S.freshBatch = batch.to + 1, nil
+        return batch.counted and "new sent" or "new failed"
+    end
+
+    -- One kind of message a tick: the hello, then records found now.
+    sendTick = function(pause)
         if not lib.IsEnabled() then return "off" end
         if InCombatLockdown and InCombatLockdown() then return "combat" end
         if not (C_ChatInfo and C_ChatInfo.SendAddonMessage) then return "no api" end
         local useChannel = channelReady and lib.UsesChannel()
         if useChannel and clock() - (roster.asked or 0) >= ROSTER_EVERY then requestRoster() end
-        sync.number()
+        if not sync.number(pause) then return "records changed" end
+        if not lib.IsEnabled() then return "off" end
+        if InCombatLockdown and InCombatLockdown() then return "combat" end
         sync.check()
         local t = clock()
         S.helloAt = S.helloAt or (t + HELLO_FIRST)
-        local list = waysNow(useChannel)
+        local list = waysNow(channelReady and lib.UsesChannel())
         if #list == 0 then return "no target" end
-        local all = t >= S.helloAt
-        if all or (S.groupHelloAt and t >= S.groupHelloAt) then
-            local msg = helloText()
-            for _, w in ipairs(list) do
-                if all or w[1] == "PARTY" or w[1] == "RAID" then sendOne(msg, w[1], w[2], nil, true) end
-            end
-            if all then S.helloAt = t + HELLO_EVERY end
-            S.groupHelloAt = nil
-            lib.stats.sentHellos = (lib.stats.sentHellos or 0) + 1
-            return "hello"
-        end
-        local msg, to, n, text = pack(L.fresh)
-        if msg then
-            L.fresh = to + 1
-            if n > 0 then
-                local okAny
-                for _, w in ipairs(list) do
-                    local ok, why = sendOne(msg, w[1], w[2], nil, true)
-                    if activity.sent then pcall(activity.sent, w[1], nil, V .. "Y|" .. text, ok, why, n) end
-                    if ok then okAny = true end
-                end
-                if okAny then lib.stats.sent = lib.stats.sent + 1 end
-                return okAny and "new sent" or "new failed"
-            end
-        end
-        local old, oldWays, kind, oldText = oldTick()
-        if old then
-            for _, w in ipairs(list) do
-                if oldWays[w[1]] then
-                    local ok, why = sendOne(old, w[1], w[2], nil, true)
-                    if activity.sent then pcall(activity.sent, w[1], nil, "2" .. kind .. "|" .. oldText, ok, why, 0) end
-                end
-            end
-            lib.stats.sent = lib.stats.sent + 1
-            return "old sent"
-        end
-        return "nothing new"
+        if announce(list, t) then return "hello" end
+        return sendFresh(list, t) or "nothing new"
     end
 
     ---------------------------------------------------------------- status
@@ -4414,17 +4309,29 @@ end
 
 -- the outcome of the last attempt is kept for /ezshare status
 function lib.SendTick()
-    local ok, note = pcall(sendTick)
-    lib.stats.note = ok and note or ("error " .. tostring(note))
+    local note
+    lib.Background("shareSend", function()
+        note = sendTick(lib.Pause)
+    end, function(ok, err)
+        lib.stats.note = ok and note or ("error " .. tostring(err))
+    end)
 end
 
 -----------------------------------------------------------------------------
 -- The hidden channel: joined in the background, kept out of the chat windows
 -----------------------------------------------------------------------------
+function sharedChannel.isPad(base)
+    return base:match("^ezwowp%d+$") ~= nil or base:match("^ezwowqpad%d+$") ~= nil
+end
+
 local function isOurChannel(name)
     if type(name) ~= "string" or isSecret(name) then return false end
-    -- the data channel and its short-lived placeholders ("EzWoWQPad1", ...)
-    return name:lower():find("ezwowq", 1, true) ~= nil
+    local base = name:lower():gsub("^%d+%.%s*", "")
+    if base == sharedChannel.name:lower() or sharedChannel.isPad(base) then return true end
+    for _, oldName in ipairs(sharedChannel.retired) do
+        if base == oldName:lower() then return true end
+    end
+    return false
 end
 
 local function removeFromChatWindows()
@@ -4432,7 +4339,7 @@ local function removeFromChatWindows()
     if type(remove) ~= "function" then return end
     for i = 1, (NUM_CHAT_WINDOWS or 10) do
         local frame = _G["ChatFrame" .. i]
-        if frame then pcall(remove, frame, CHANNEL_NAME) end
+        if frame then pcall(remove, frame, sharedChannel.name) end
     end
 end
 
@@ -4441,19 +4348,13 @@ end
 -- game's own channels never use. Numbers can't be picked, so placeholder
 -- channels are joined one at a time until one lands on 9 or higher; the data
 -- channel joined after that gets 10 or higher, and the placeholders are left
--- again. The numbers of the player's own channels never change. When that
--- fails, sharing goes through the party, raid and guild only (this session).
+-- again. The numbers of the player's own channels never change.
 local LOW_LIMIT = 10
 local MAX_SLOT = tonumber(MAX_WOW_CHAT_CHANNELS) or 20
-local PAD_PREFIX = "EzWoWQPad"
 local MAX_PADS = 12
-local channelGaveUp, placing = false, false
-local staleWaits = 0
-
-local function channelIndex(name)
-    local ok, id = pcall(GetChannelName, name)
-    return ok and type(id) == "number" and not isSecret(id) and id > 0 and id or nil
-end
+local channelTiming = { join = 1, leave = 4, retry = 20 }
+local MAX_ATTEMPTS = 3
+local placing, placeFailures = false, 0
 
 local function joinByName(name)
     local join = (type(JoinTemporaryChannel) == "function" and JoinTemporaryChannel)
@@ -4463,7 +4364,7 @@ local function joinByName(name)
 end
 
 local function leaveByName(name)
-    if channelIndex(name) and type(LeaveChannelByName) == "function" then pcall(LeaveChannelByName, name) end
+    if channelNumber(name) and type(LeaveChannelByName) == "function" then pcall(LeaveChannelByName, name) end
 end
 
 -- true when the game's General channel ("공개 - 오그리마") is in. It often comes
@@ -4519,114 +4420,177 @@ local function later(seconds, fn)
     if C_Timer and C_Timer.After then C_Timer.After(seconds, function() pcall(fn) end) end
 end
 
-local function joinedPads()
+local function joinedSetupChannels()
     local list = {}
     for index = 1, MAX_SLOT do
         local ok, id, name = pcall(GetChannelName, index)
-        if ok and type(id) == "number" and id == index and type(name) == "string" and not isSecret(name)
-            and name:find(PAD_PREFIX, 1, true) == 1 then
+        if ok and type(id) == "number" and not isSecret(id) and id == index and type(name) == "string" and not isSecret(name)
+            and sharedChannel.isPad(name:lower()) then
             list[#list + 1] = name
         end
+    end
+    for _, oldName in ipairs(sharedChannel.retired) do
+        if channelNumber(oldName) then list[#list + 1] = oldName end
     end
     return list
 end
 
-local function clearPads(tries)
-    if placing then return end
-    tries = tries or 0
-    local pads = joinedPads()
-    if #pads == 0 or tries >= 4 then return end
-    for _, name in ipairs(pads) do leaveByName(name) end
-    later(2, function() clearPads(tries + 1) end)
+local function clearSetupChannels(done)
+    local tries = {}
+    local function clearNext()
+        for _, name in ipairs(joinedSetupChannels()) do
+            local count = tries[name] or 0
+            if count < MAX_ATTEMPTS then
+                tries[name] = count + 1
+                leaveByName(name)
+                later(channelTiming.leave, clearNext)
+                return
+            end
+        end
+        done()
+    end
+    clearNext()
 end
 
 local function whenJoined(name, fn, tries)
     tries = tries or 0
-    local index = channelIndex(name)
-    if index or tries >= 8 then fn(index) return end
+    local index = channelNumber(name)
+    if index or tries >= 12 then fn(index) return end
     later(0.5, function() whenJoined(name, fn, tries + 1) end)
 end
 
-local function finishPlacing(ok)
-    placing = false
-    if ok then
+local function useJoinedChannel()
+    if (channelNumber() or 0) < LOW_LIMIT then
+        channelReady = false
+        return false
+    end
+    placeFailures = 0
+    if not channelReady then
         channelReady = true
         later(1, removeFromChatWindows)
         later(3, requestRoster)
         if lib.SyncChannelReady then lib.SyncChannelReady() end
-    else
-        channelReady = false
-        channelGaveUp = true
-        leaveByName(CHANNEL_NAME)
     end
-    later(1, clearPads)
+    return true
+end
+
+local function finishPlacing(rebuild)
+    local function clean()
+        clearSetupChannels(function()
+            if not lib.UsesChannel() then
+                placing = false
+                lib.LeaveChannel()
+            elseif useJoinedChannel() then
+                placing = false
+            elseif rebuild == false then
+                placeFailures = MAX_ATTEMPTS
+                placing = false
+            else
+                placeFailures = placeFailures + 1
+                if placeFailures >= MAX_ATTEMPTS then
+                    placing = false
+                else
+                    later(channelTiming.retry, function()
+                        placing = false
+                        lib.JoinChannel()
+                    end)
+                end
+            end
+        end)
+    end
+    local mine = channelNumber()
+    if mine and (mine < LOW_LIMIT or not lib.UsesChannel()) then
+        leaveByName(sharedChannel.name)
+        later(channelTiming.leave, clean)
+    else
+        clean()
+    end
 end
 
 local function relocate()
-    placing = true
-    channelReady = false
-    leaveByName(CHANNEL_NAME)
+    local firstDelay = channelNumber() and channelTiming.leave or channelTiming.join
+    leaveByName(sharedChannel.name)
     local count = 0
+    lib.stats.channelJoinAttempt, lib.stats.channelJoinNotice = 0, nil
 
     local function joinOurs()
-        joinByName(CHANNEL_NAME)
-        whenJoined(CHANNEL_NAME, function(index)
-            finishPlacing(index ~= nil and index >= LOW_LIMIT)
+        if not lib.UsesChannel() then finishPlacing() return end
+        if channelNumber() then finishPlacing() return end
+        lib.stats.channelJoinAttempt = lib.stats.channelJoinAttempt + 1
+        local name = sharedChannel.name
+        joinByName(name)
+        whenJoined(name, function()
+            later(channelTiming.leave, function()
+                local mine = channelNumber()
+                if not lib.UsesChannel() or mine then
+                    finishPlacing()
+                elseif lib.stats.channelJoinAttempt < MAX_ATTEMPTS then
+                    -- Hold the occupied slots while retrying the real channel.
+                    later(channelTiming.retry, joinOurs)
+                else
+                    finishPlacing(false)
+                end
+            end)
         end)
     end
 
-    local function addPad()
-        if count >= MAX_PADS then joinOurs() return end
-        count = count + 1
-        local name = PAD_PREFIX .. count
-        joinByName(name)
+    local function addPad(attempt)
+        if not lib.UsesChannel() then finishPlacing() return end
+        attempt = attempt or 1
+        if attempt == 1 then
+            if count >= MAX_PADS then joinOurs() return end
+            count = count + 1
+        end
+        local name = sharedChannel.padPrefix .. count
+        local requestedAt = clock()
+        if not channelNumber(name) then joinByName(name) end
         whenJoined(name, function(index)
-            if not index then
-                finishPlacing(false)
-            elseif index >= LOW_LIMIT - 1 then
-                joinOurs()
+            if index then
+                local wait = max(0, channelTiming.join - (clock() - requestedAt))
+                later(wait, index >= LOW_LIMIT - 1 and joinOurs or addPad)
+            elseif attempt < MAX_ATTEMPTS then
+                -- Keep the occupied slots while the server's channel throttle settles.
+                later(channelTiming.retry, function() addPad(attempt + 1) end)
             else
-                later(1, addPad)
+                finishPlacing(false)
             end
         end)
     end
 
-    later(1.5, addPad)
+    later(firstDelay, addPad)
 end
 
 function lib.JoinChannel()
-    if channelGaveUp or placing or not lib.UsesChannel() then return end
+    if placeFailures >= MAX_ATTEMPTS or placing or not lib.UsesChannel() then return end
     if InCombatLockdown and InCombatLockdown() then
         later(10, lib.JoinChannel)
         return
     end
-    if #joinedPads() > 0 and staleWaits < 3 then
-        staleWaits = staleWaits + 1
-        clearPads()
-        later(3, lib.JoinChannel)
-        return
-    end
-    local mine = channelIndex(CHANNEL_NAME)
-    if mine and mine >= LOW_LIMIT then
-        channelReady = true
-        later(1, removeFromChatWindows)
-        later(3, requestRoster)
-        if lib.SyncChannelReady then lib.SyncChannelReady() end
-        return
-    end
+    local mine = channelNumber()
     -- placeholders take the lowest free numbers: General first (a minute at most,
     -- for a player who left it)
-    if not lib.GeneralChannelIn() and (lib.generalWaits or 0) < 12 then
+    if (not mine or mine < LOW_LIMIT) and not lib.GeneralChannelIn() and (lib.generalWaits or 0) < 12 then
         lib.generalWaits = (lib.generalWaits or 0) + 1
         later(5, lib.JoinChannel)
         return
     end
-    relocate()
+    placing = true
+    clearSetupChannels(function()
+        if not lib.UsesChannel() then
+            placing = false
+            lib.LeaveChannel()
+        elseif useJoinedChannel() then
+            placing = false
+        else
+            relocate()
+        end
+    end)
 end
 
 function lib.LeaveChannel()
     channelReady = false
-    leaveByName(CHANNEL_NAME)
+    if placing then return end
+    leaveByName(sharedChannel.name)
 end
 
 -- join / leave notices and any text typed into the channel are not shown
@@ -4670,7 +4634,7 @@ function lib.SetEnabled(on, useChannel)
     s.off = not on or nil
     if useChannel ~= nil then s.noChannel = not useChannel or nil end
     if lib.UsesChannel() then
-        channelGaveUp = false
+        placeFailures = 0
         if lib.started then lib.JoinChannel() end
     else
         lib.LeaveChannel()
@@ -5130,8 +5094,18 @@ function lib.Slash(msg)
         lib.SetMapArrow(on)
         say(on and T("mapArrowOn") or T("mapArrowOff"))
     elseif msg == "status" then
+        local stats = lib.stats
         say(lib.IsEnabled() and T("on") or T("off"))
         if lib.IsEnabled() then say(lib.UsesChannel() and T("channelOn") or T("channelOff")) end
+        if lib.UsesChannel() then
+            local number = channelReady and channelNumber()
+            if number then
+                say(format(T("channelJoined"), number, sharedChannel.name))
+            elseif (stats.channelJoinAttempt or 0) > 0 then
+                say(format(T("channelJoinStatus"), sharedChannel.name, stats.channelJoinAttempt,
+                    stats.channelJoinNotice or T("channelJoinNoReply")))
+            end
+        end
         say(lib.TooltipLinesOn() and T("tipLinesOn") or T("tipLinesOff"))
         say(lib.MapMarksOn() and T("mapOn") or T("mapOff"))
         if lib.MapMarksOn() then say(lib.SharedMarksOn() and T("sharedMarksOn") or T("sharedMarksOff")) end
@@ -5139,7 +5113,6 @@ function lib.Slash(msg)
         say(lib.MapArrowOn() and T("mapArrowOn") or T("mapArrowOff"))
         say(format(T("status"), counts()))
         say(format(T("applied"), counts(true)))
-        local stats = lib.stats
         say(format(T("traffic"), stats.received, stats.players, stats.sent))
         say(format(T("lastSend"), tostring(stats.note or "-"), #targets()))
         local parts = {}
@@ -5813,7 +5786,7 @@ local function setupWindow()
                     parts[#parts + 1] = format(T("sumChannel"), num,
                         tostring(roster.channelCount or roster.raw or "-"), #roster.list)
                 else
-                    parts[#parts + 1] = T("sumChannelWait")
+                    parts[#parts + 1] = T(placeFailures >= MAX_ATTEMPTS and "sumChannelFailed" or "sumChannelWait")
                 end
             end
             if IsInGuild and IsInGuild() then parts[#parts + 1] = T("wayGuild") end
@@ -6532,8 +6505,14 @@ function lib.OnEvent(event, ...)
         local ours = displayRow()
         if type(index) == "number" and not isSecret(index) and ours and index ~= ours then return end
         if readRoster() then
-            releaseHeld()
             if restoreTo and C_Timer and C_Timer.After then C_Timer.After(1, function() pcall(restoreSelection) end) end
+        end
+    elseif event == "CHAT_MSG_CHANNEL_NOTICE" then
+        local notice, _, _, _, _, _, _, _, channelBaseName = ...
+        if type(channelBaseName) == "string" and not isSecret(channelBaseName)
+            and channelBaseName:lower() == sharedChannel.name:lower()
+            and type(notice) == "string" and not isSecret(notice) then
+            lib.stats.channelJoinNotice = notice
         end
     elseif event == "CHAT_MSG_CHANNEL_JOIN" or event == "CHAT_MSG_CHANNEL_LEAVE" then
         local _, name, _, _, _, _, _, _, channelBaseName, _, _, guid = ...
@@ -6611,7 +6590,7 @@ if not lib.events then
 end
 
 -- events added after the first version (the frame may come from an older copy)
-for _, event in ipairs({ "CHANNEL_ROSTER_UPDATE", "CHAT_MSG_CHANNEL_JOIN", "CHAT_MSG_CHANNEL_LEAVE", "MERCHANT_SHOW",
+for _, event in ipairs({ "CHANNEL_ROSTER_UPDATE", "CHAT_MSG_CHANNEL_NOTICE", "CHAT_MSG_CHANNEL_JOIN", "CHAT_MSG_CHANNEL_LEAVE", "MERCHANT_SHOW",
     "TRAINER_SHOW", "GOSSIP_SHOW", "PLAYER_SOFT_INTERACT_CHANGED", "GROUP_JOINED" }) do
     pcall(lib.events.RegisterEvent, lib.events, event)
 end
