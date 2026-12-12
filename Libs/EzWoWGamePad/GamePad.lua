@@ -25,7 +25,7 @@
 --    code, or a frame made inside an open game window, runs the game's
 --    gamepad navigation code from that call: it is refused and the
 --    navigation stays broken until the interface is reloaded (tested).
--- 5. KeepOnScreen(): an EzWoW window taller than the screen (a small screen,
+-- 5. KeepOnScreen(): an EzWoW window wider or taller than the screen (a small screen,
 --    a large UI scale) is shrunk to fit, also when it grows or the UI scale
 --    changes. Every addon works alone, so this lives in each copy too.
 -- Secure buttons (items, spells) can't be clicked by addon code: while one
@@ -34,7 +34,7 @@ local _, ns = ...
 local type, pairs, ipairs, pcall, tonumber, select = type, pairs, ipairs, pcall, tonumber, select
 local abs, huge = math.abs, math.huge
 
-local LIB_VERSION = 27
+local LIB_VERSION = 28
 
 -- one table for every copy, so a newer copy loaded later updates the
 -- functions the older addons already hold
@@ -101,7 +101,7 @@ local KNOWN_WINDOWS = {
     "EzWoWChatTranslatorOptions", "EzWoWChatTranslatorCopy",
     "EzWoWDruidFormsConfig", "EzWoWDruidFormsMenu", "EzWoWDruidFormsDonate",
     "EzWoW_DungeonRouteGuideFrame", "EzWoW_DungeonRouteGuideMapPanel", "EzWoW_DungeonRouteGuideConfig", "EzWoW_DungeonRouteGuideWingPicker", "EzWoW_DungeonRouteGuideDonate",
-    "EzWoW_DungeonRouteGuideExport",
+    "EzWoW_DungeonRouteGuideExport", "EzWoWDungeonEarningsHistory",
     "EzWoWErrorCatcherMain", "EzWoWErrorCatcherDonate",
     "EzWoWFlightMapFrame", "EzWoWFlightMapSettings", "EzWoWFlightMapWorldPopover", "EzWoWFlightMapConfirm", "EzWoWFlightMapDonate",
     "EzWoWFontChangerSettings", "EzWoWFontChangerFamily", "EzWoWFontChangerAdvanced", "EzWoWFontChangerTest",
@@ -110,7 +110,7 @@ local KNOWN_WINDOWS = {
     "EzWoWMapFinderPanel", "EzWoWMapFinderSettings", "EzWoWMapFinderDonate",
     "EzWoWMiniGamesWindow",
     "EzWoWProfessionRecipesFrame", "EzWoWProfessionRecipesSettings", "EzWoWProfessionRecipesDonate",
-    "EzWoWQuestSettings",
+    "EzWoWQuestSettings", "EzWoWQuestProgressWindow",
     "EzWoWShareWindow",
     "EzWoW_SmartFishingWindow", "EzWoW_SmartFishingMapLegend", "EzWoW_SmartFishingConfig", "EzWoW_SmartFishingDonate",
     "EzWoWSpellControlSettings", "EzWoWSpellControlSpellsByLevel", "EzWoWSpellControlDonate",
@@ -1162,8 +1162,8 @@ do
 end
 
 -----------------------------------------------------------------------------
--- 5. Windows on small screens: KeepOnScreen(frame) shrinks a window taller
--- than the screen to fit, now and whenever it opens, its size changes or the
+-- 5. Windows on small screens: KeepOnScreen(frame) fits both dimensions,
+-- now and whenever the window opens, its size changes or the
 -- UI scale / screen size changes. Each EzWoW window calls it right after it
 -- is made (a new frame starts shown, so its first OnShow never comes).
 -----------------------------------------------------------------------------
@@ -1171,11 +1171,15 @@ lib.fitted = lib.fitted or setmetatable({}, { __mode = "k" })
 
 function lib.FitToScreen(frame)
     if type(frame) ~= "table" or type(frame.GetHeight) ~= "function" then return end
-    local avail = UIParent and UIParent:GetHeight()
-    local h = frame:GetHeight()
-    if type(avail) ~= "number" or avail <= 0 or type(h) ~= "number" or h <= 0 then return end
-    local s = math.max(0.5, math.min(1, (avail - 20) / h))
-    if abs((frame:GetScale() or 1) - s) > 0.001 then frame:SetScale(s) end
+    local width, height = ask(frame, "GetWidth"), ask(frame, "GetHeight")
+    local screenW, screenH = ask(UIParent, "GetWidth"), ask(UIParent, "GetHeight")
+    if not (width and height and screenW and screenH and width > 0 and height > 0 and screenW > 20 and screenH > 20) then return end
+    local scale = ask(frame, "GetScale") or 1
+    local effective = ask(frame, "GetEffectiveScale") or scale
+    if scale <= 0 or effective <= 0 then return end
+    local ratio = (ask(UIParent, "GetEffectiveScale") or 1) * scale / effective
+    local fit = math.min(1, (screenW - 20) * ratio / width, (screenH - 20) * ratio / height)
+    if fit > 0 and abs(scale - fit) > 0.001 then frame:SetScale(fit) end
 end
 
 function lib.KeepOnScreen(frame)

@@ -190,11 +190,13 @@ function UIKit:CreateButton(parent, width, height, text, accent, fontObject)
     end
     function b:SetActive(value)
         self.active = value and true or false
+        if ns.Skin then ns.Skin.Select(self, self.active and self.enabledState) end
         paintButton(self)
     end
     function b:SetEnabledState(value)
         self.enabledState = value and true or false
         self:SetEnabled(self.enabledState)
+        if ns.Skin then ns.Skin.Select(self, self.active and self.enabledState) end
         paintButton(self)
     end
     b:SetScript("OnEnter", function(self)
@@ -215,11 +217,13 @@ function UIKit:CreateButton(parent, width, height, text, accent, fontObject)
     b:SetScript("OnMouseUp", function(self) self.label:SetPoint("CENTER", 0, 0) end)
     b:SetLabel(text)
     paintButton(b)
+    if ns.Skin then ns.Skin.Button(b, accent and "green") end
     return b
 end
 
 function UIKit:CreateCloseButton(parent, onClick)
     local close = self:CreateButton(parent, 22, 22, "X")
+    if ns.Skin then ns.Skin.Button(close, "red") end
     close:SetFrameLevel(parent:GetFrameLevel() + 3)
     close:SetScript("OnClick", onClick)
     return close
@@ -228,6 +232,7 @@ end
 -- Check box with a label on its right. Returns check, label.
 function UIKit:CreateCheck(parent, onClick)
     local c = CreateFrame("CheckButton", nil, parent, "UICheckButtonTemplate")
+    if ns.Skin then ns.Skin.Check(c) end
     c:SetSize(24, 24)
     local t = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
     t:SetPoint("LEFT", c, "RIGHT", 4, 0)
@@ -244,6 +249,7 @@ function UIKit:CreateEditBox(parent, width, height, placeholderFn, multiLine)
     self:ApplyBackdrop(box)
     box:SetBackdropColor(rgba(S.bgInput))
     box:SetBackdropBorderColor(rgba(S.border))
+    if ns.Skin then ns.Skin.Input(box) end
 
     local edit = CreateFrame("EditBox", nil, box)
     edit:SetFontObject(ChatFontNormal)
@@ -305,6 +311,7 @@ function UIKit:CreateHeader(frame, title)
     line:SetPoint("BOTTOMLEFT", 0, 0)
     line:SetPoint("BOTTOMRIGHT", 0, 0)
     line:SetHeight(2)
+    if ns.Skin then ns.Skin.Header(top, line) end
 
     local icon = top:CreateTexture(nil, "ARTWORK")
     icon:SetSize(28, 28)
@@ -329,6 +336,7 @@ function UIKit:CreateSectionLabel(parent, x, y)
     t:SetPoint("TOPLEFT", x, y)
     t:SetJustifyH("LEFT")
     t:SetTextColor(rgba(ns.Style.accent))
+    if ns.Skin then ns.Skin.Section(t) end
     return t
 end
 
@@ -350,6 +358,7 @@ function UIKit:CreateScrollList(parent, rowHeight, rowGap, wheelStep, createRow,
     local thumb = list:CreateTexture(nil, "ARTWORK")
     thumb:SetColorTexture(S.accent[1], S.accent[2], S.accent[3], 0.75)
     thumb:SetWidth(4)
+    if ns.Skin then ns.Skin.Scroll(track, thumb) end
 
     local step = rowHeight + rowGap
 
@@ -451,6 +460,7 @@ function UIKit:ShowMenu(anchor, items, opts)
         menu:SetClampedToScreen(true)
         menu:EnableMouse(true)
         self:ApplyBackdrop(menu, 1, 1)
+        if ns.Skin then ns.Skin.Card(menu) end
         menu.rows = {}
         menu:Hide()
         menu:SetScript("OnShow", function() watchOutsideClicks(true) end)

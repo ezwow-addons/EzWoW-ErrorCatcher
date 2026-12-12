@@ -38,7 +38,7 @@ local ADDON_NAME, ns = ...
 local type, pairs, ipairs, tonumber, tostring, pcall, next = type, pairs, ipairs, tonumber, tostring, pcall, next
 local floor, format, concat, max, min = math.floor, string.format, table.concat, math.max, math.min
 
-local LIB_VERSION = 29
+local LIB_VERSION = 32
 
 -- one table for every copy (a newer copy updates the functions in it)
 local lib = _G.EzWoW_Share
@@ -609,7 +609,10 @@ local function tipHostLoaded(list)
 end
 -- the player's choice only
 function lib.TooltipLinesOn() return settings().noTooltip ~= true end
-function lib.SetTooltipLines(on) settings().noTooltip = not on or nil end
+function lib.SetTooltipLines(on)
+    settings().noTooltip = not on or nil
+    for _, fn in pairs(lib.callbacks or {}) do pcall(fn, { tooltip = true }) end
+end
 -- Marks on the maps (the player's choice): every EzWoW mark at once, and,
 -- under it, the marks only the shared records make (zone exits, shared
 -- gathering spots, other players' fishing spots). The addons that draw them
@@ -698,7 +701,13 @@ end
 -- hands the frame back once the time is used (weight: how big the step was).
 -----------------------------------------------------------------------------
 do
-    local BUDGET_MS = 3
+    -- These three workers run independently. Cap their combined cooperative
+    -- slices at 3 ms (1 ms in combat); leave UI and network callbacks alone.
+    function lib.WorkBudget(worker, combat)
+        if worker == "kit" then return combat and 0.65 or 1.25 end
+        if worker == "gear" then return combat and 0 or 0.90 end
+        return combat and 0.35 or 0.85
+    end
     local queue, byKey = {}, {}
     local running, deadline, steps = nil, 0, 0
 
@@ -710,9 +719,9 @@ do
     function lib.Pause(weight)
         if not running or coroutine.running() ~= running then return end
         steps = steps + (tonumber(weight) or 1)
-        if steps >= 32 then
+        if steps >= 16 then
             steps = 0
-            if clockMs() > deadline then coroutine.yield() end
+            if clockMs() >= deadline then coroutine.yield() end
         end
     end
 
@@ -737,7 +746,8 @@ do
     local frame = CreateFrame("Frame")
     frame:Hide()
     frame:SetScript("OnUpdate", function(self)
-        local untilMs = clockMs() + BUDGET_MS
+        local combat = InCombatLockdown and InCombatLockdown()
+        local untilMs = clockMs() + lib.WorkBudget("share", combat)
         local turns = 0
         while queue[1] and turns < 20 and clockMs() < untilMs do
             turns = turns + 1
@@ -771,22 +781,42 @@ do
     -- maxAge = seconds or fn -> seconds }
     ---------------------------------------------------------------------------
     local WAIT, RETRY = 2, 60
-    local lookups = {}
+    local lookups, listeners = {}, {}
+
+    -- Changes to the input and publication of a complete result are different
+    -- events. Readers may keep the previous answer until the new one is ready.
+    function lib.OnLookupReady(key, fn)
+        if type(key) == "string" then listeners[key] = type(fn) == "function" and fn or nil end
+    end
+
+    function lib.LookupVersion(name)
+        local l = lookups[name]
+        return l and l.revision or 0
+    end
 
     function lib.DefineLookup(name, spec)
         lookups[name] = spec
     end
 
     local function start(name, l)
-        lib.Background("lookup:" .. name, function()
+        local queued = lib.Background("lookup:" .. name, function()
             l.dirty = false
             local input = l.input and l.input()
             local value = l.build()
             l.value, l.builtFrom, l.builtAt = value, input, clock()
         end, function(ok)
             l.pending = false
-            if not ok then l.retryAt = clock() + RETRY end
+            if not ok then
+                l.retryAt = clock() + RETRY
+                l.dirty = true
+                return
+            end
+            l.revision = (l.revision or 0) + 1
+            for _, fn in pairs(listeners) do pcall(fn, name, l.revision) end
+            -- Input might have changed while the builder yielded.
+            if l.dirty and C_Timer and C_Timer.After then lib.Lookup(name) end
         end)
+        if queued == nil then l.pending = false end
     end
 
     function lib.Lookup(name)
@@ -809,6 +839,27 @@ do
         return l.value
     end
 
+    -- Loot changes a single relationship. Keep the last complete directory
+    -- and replace just that item's list. Readers across a yield can finish
+    -- their previous list. A concurrent full build still uses its dirty flag.
+    function lib.IndexDrop(src, id)
+        local l = lookups.drops
+        if not l or not l.value or l.dirty or l.pending or l.input() ~= l.builtFrom then return false end
+        local previous, mine, nextList = l.value[id], lib.Data().drops, {}
+        local inserted = false
+        for _, other in ipairs(previous or {}) do
+            if not inserted and not (mine[other] and mine[other][id]) then
+                nextList[#nextList + 1], inserted = src, true
+            end
+            if other ~= src then nextList[#nextList + 1] = other end
+        end
+        if not inserted then nextList[#nextList + 1] = src end
+        l.value[id] = nextList
+        l.revision = (l.revision or 0) + 1
+        if not previous and lookups.scrolls then lookups.scrolls.dirty = true end
+        return true
+    end
+
     -- kind nil: all of them (saved copies joined)
     function lib.LookupsChanged(kind)
         for _, l in pairs(lookups) do
@@ -818,10 +869,10 @@ do
 end
 
 local pendingKinds = {}
-local function changed(kind)
+local function changed(kind, indexed)
     activity.seq = activity.seq + 1
     pendingKinds[kind] = true
-    lib.LookupsChanged(kind)
+    if not indexed then lib.LookupsChanged(kind) end
 end
 
 local function flushChanged()
@@ -962,7 +1013,55 @@ end
 -----------------------------------------------------------------------------
 -- Recording: item drops (loot window) and where objects were looted
 -----------------------------------------------------------------------------
-local lootSeen = {}   -- "guid:itemID" -> true (this session; a loot window can open twice)
+-- A fixed-size FIFO. Expiry is measured from insertion; duplicate reads do not extend a window.
+local function newRecentCache(lifetime, limit, rejectOverflow)
+    local values, keys, expires = {}, {}, {}
+    local head, count, timer = 1, 0, nil
+
+    local function removeOldest()
+        values[keys[head]] = nil
+        keys[head], expires[head] = nil, nil
+        head = head % limit + 1
+        count = count - 1
+    end
+
+    local function prune(t)
+        if count == 0 then return end
+        while count > 0 and expires[head] <= t do removeOldest() end
+        if count == 0 then
+            values, keys, expires = {}, {}, {}
+            head = 1
+        end
+    end
+
+    local function sweep()
+        timer = nil
+        prune(GetTime())
+        if count > 0 then timer = C_Timer.NewTimer(lifetime, sweep) end
+    end
+
+    return function(key, makeValue)
+        local t = GetTime()
+        prune(t)
+        if values[key] ~= nil then return values[key], false end
+        if count == limit then
+            if rejectOverflow then return nil, false end
+            removeOldest()
+        end
+        local slot = (head - 1 + count) % limit + 1
+        local value = makeValue and makeValue() or true
+        values[key], keys[slot], expires[slot] = value, key, t + lifetime
+        count = count + 1
+        if not timer and C_Timer and C_Timer.NewTimer then
+            timer = C_Timer.NewTimer(lifetime, sweep)
+        end
+        return value, true
+    end
+end
+lib.NewRecentCache = newRecentCache
+
+-- A loot window can open more than once for the same source.
+local seenLoot = newRecentCache(2 * 60 * 60, 8192)
 local GATHER_SAME = 3          -- yards: closer than this is the same spot
 local GATHER_MAX = 30          -- spots kept per object
 
@@ -1023,7 +1122,7 @@ local function onLootOpened()
     local count = GetNumLootItems and GetNumLootItems() or 0
     if isSecret(count) then return end
     local drops = lib.Data().drops
-    local any = false
+    local any, indexed = false, true
     local spot
     for slot = 1, count do
         local okLink, link = pcall(GetLootSlotLink, slot)
@@ -1046,11 +1145,12 @@ local function onLootOpened()
                     end
                     if src then
                         local key = guid .. ":" .. itemID
-                        if not lootSeen[key] then
-                            lootSeen[key] = true
+                        local _, first = seenLoot(key)
+                        if first then
                             drops[src] = drops[src] or {}
                             local n = drops[src][itemID]
                             drops[src][itemID] = (type(n) == "number" and n or 0) + 1
+                            if not n and indexed then indexed = lib.IndexDrop and lib.IndexDrop(src, itemID) end
                             any = true
                         end
                     end
@@ -1058,7 +1158,7 @@ local function onLootOpened()
             end
         end
     end
-    if any then changed("drops") end
+    if any then changed("drops", indexed) end
 end
 
 -----------------------------------------------------------------------------
@@ -1082,18 +1182,23 @@ do
         if not seed or key == nil then return false end
         local byKey = sets[kind]
         if not byKey or byKey.seed ~= seed then
-            byKey = { seed = seed, of = {} }
+            byKey = { seed = seed, of = {}, keys = {}, cursor = 0 }
             sets[kind] = byKey
         end
         local set = byKey.of[key]
-        if set == nil then
-            set = false
+        if not set then
             local list = seed[key]
-            if type(list) == "table" then
-                set = {}
-                for _, v in ipairs(list) do set[v] = true end
+            if type(list) ~= "table" then return false end
+            if #list <= 16 then
+                for _, v in ipairs(list) do if v == value then return true end end
+                return false
             end
-            byKey.of[key] = set
+            byKey.cursor = byKey.cursor % 128 + 1
+            local old = byKey.keys[byKey.cursor]
+            if old then byKey.of[old] = nil end
+            set = {}
+            for _, v in ipairs(list) do set[v] = true end
+            byKey.keys[byKey.cursor], byKey.of[key] = key, set
         end
         return set and set[value] == true or false
     end
@@ -1468,15 +1573,12 @@ local function senderHash(sender)
     return h
 end
 
-local received = {}   -- sender hash -> { t, n } (this session)
-
+-- A full limiter keeps existing quotas and declines new senders until space expires.
+local senderWindow = newRecentCache(60, 4096, true)
+local function newCounter() return { n = 0 } end
 local function allow(hash, n)
-    local t = GetTime and GetTime() or 0
-    local row = received[hash]
-    if not row or t - row.t > 60 then
-        row = { t = t, n = 0 }
-        received[hash] = row
-    end
+    local row = senderWindow(hash, newCounter)
+    if not row then return false end
     row.n = row.n + n
     return row.n <= RECEIVE_PER_MINUTE
 end
@@ -1778,7 +1880,7 @@ local function receiveDrop(body, hash, needed)
     drops[src] = drops[src] or {}
     drops[src][itemID] = "s"
     voteDone("other", voteKey)
-    changed("drops")
+    changed("drops", lib.IndexDrop(src, itemID))
 end
 
 -- G: "objectID,continent,x,y" (used as it arrives)
@@ -4748,6 +4850,7 @@ function lib.SetupSettings()
             end
         end
         look()
+        if ns.Skin then ns.Skin.Button(b, accent and "blue") end
         b:SetScript("OnEnter", function(self)
             if not self.SetBackdropColor then return end
             self:SetBackdropColor(0.18, 0.28, 0.35, 1)
@@ -4865,6 +4968,7 @@ function lib.SetupSettings()
             f:SetBackdrop(LINE)
             f:SetBackdropColor(C.bg[1], C.bg[2], C.bg[3], 0.97)
             f:SetBackdropBorderColor(C.border[1], C.border[2], C.border[3], 1)
+            if ns.Skin then ns.Skin.Window(f) end
         end
         if type(UISpecialFrames) == "table" then table.insert(UISpecialFrames, "EzWoWShareSettings") end
 
@@ -4886,6 +4990,7 @@ function lib.SetupSettings()
         accentLine:SetPoint("BOTTOMLEFT", top, "BOTTOMLEFT", 0, 0)
         accentLine:SetPoint("BOTTOMRIGHT", top, "BOTTOMRIGHT", 0, 0)
         accentLine:SetHeight(2)
+        if ns.Skin then ns.Skin.Header(top, accentLine) end
         local icon = top:CreateTexture(nil, "ARTWORK")
         icon:SetSize(28, 28)
         icon:SetPoint("TOPLEFT", 14, -14)
@@ -5923,6 +6028,7 @@ local function setupWindow()
         for _, b in ipairs(ui.tabs) do
             b.text:SetText(T(TAB_TITLES[b.key]))
             if b.key == ui.tab then tint(b, BTN_ON, BORDER_ON) else tint(b, BTN, BORDER) end
+            if ns.Skin then ns.Skin.Select(b, b.key == ui.tab) end
         end
         ui.shareBtn.text:SetText(lib.IsEnabled() and T("btnShareOn") or T("btnShareOff"))
         ui.channelBtn.text:SetText(settings().noChannel and T("btnChannelOff") or T("btnChannelOn"))
@@ -5945,6 +6051,7 @@ local function setupWindow()
         local b = CreateFrame("Button", nil, parent, "BackdropTemplate")
         b:SetSize(w, h)
         paint(b, BTN, BORDER)
+        if ns.Skin then ns.Skin.Button(b) end
         local fs = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         fs:SetPoint("CENTER")
         b.text = fs
@@ -5970,6 +6077,7 @@ local function setupWindow()
         f:SetScript("OnDragStart", function(self) self:StartMoving() end)
         f:SetScript("OnDragStop", function(self) self:StopMovingOrSizing() end)
         paint(f, BG, BORDER)
+        if ns.Skin then ns.Skin.Window(f) end
         if type(UISpecialFrames) == "table" then table.insert(UISpecialFrames, "EzWoWShareWindow") end
 
         ui.title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
@@ -6012,6 +6120,7 @@ local function setupWindow()
         list:SetPoint("TOPLEFT", PAD, -118)
         list:SetSize(LIST_W, HEAD_H + ROWS * ROW_H + 8)
         paint(list, PANEL, BORDER)
+        if ns.Skin then ns.Skin.Card(list) end
         list:EnableMouseWheel(true)
 
         local head = CreateFrame("Frame", nil, list)
@@ -6067,6 +6176,7 @@ local function setupWindow()
         bar:SetWidth(10)
         bar:SetOrientation("VERTICAL")
         paint(bar, PANEL, BORDER)
+        if ns.Skin then ns.Skin.Input(bar) end
         local thumb = bar:CreateTexture(nil, "OVERLAY")
         thumb:SetColorTexture(0.30, 0.45, 0.55, 1)
         thumb:SetSize(8, 30)
@@ -6163,8 +6273,9 @@ local TIP_SOURCES_SHIFT = 10   -- with Shift held: the list opens up
 local NAMES_PER_LINE = 3        -- an opened list goes down, this many names a line
 local COMMON_DROP = 20          -- dropped by this many or more: not listed by name
 
-local function tipLimit()
-    return (IsShiftKeyDown and IsShiftKeyDown()) and TIP_SOURCES_SHIFT or TIP_SOURCES
+local function tipLimit(shift)
+    if shift == nil then shift = IsShiftKeyDown and IsShiftKeyDown() end
+    return shift and TIP_SOURCES_SHIFT or TIP_SOURCES
 end
 
 local function ownTooltip(tip)
@@ -6213,25 +6324,31 @@ local function namesText(names, total)
 end
 
 -- "Drops from" text of an item (nil: no named source)
-function lib.DropText(itemID)
-    local list = lib.GetDropSources(itemID)
+function lib.DropText(itemID, shift, checkpoint)
+    itemID = tonumber(itemID)
+    local index = itemID and lib.Lookup("drops")
+    local list = index and index[itemID]
     if not list or #list == 0 then return nil end
-    -- sources without a known name are left out (no bare "object" word)
+    -- Read the source IDs in place. GetDropSources still returns independent
+    -- rows for external callers, but a tooltip doesn't need those copies.
+    local mine, limit = lib.Data().drops, tipLimit(shift)
     local names, seen, total, shared = {}, {}, 0, 0
-    for _, row in ipairs(list) do
-        local name = lib.SourceName(row.src)
+    for i, src in ipairs(list) do
+        local name = lib.SourceName(src)
         if name and not seen[name] then
             seen[name] = true
             total = total + 1
-            if row.shared then shared = shared + 1 end
-            if #names < tipLimit() then names[#names + 1] = name end
+            local record = mine[src]
+            if type(record) == "table" and record[itemID] == "s" then shared = shared + 1 end
+            if #names < limit then names[#names + 1] = name end
         end
+        if checkpoint and i % 16 == 0 then checkpoint() end
     end
     if #names == 0 then return nil end
     -- how many of them came from other players
     local mark = shared > 0 and (" |cff8398A6" .. format(T("fromOthers"), shared) .. "|r") or ""
     -- dropped all over (cloth, coins...): only how many (Shift opens the first ten)
-    if total >= COMMON_DROP and not (IsShiftKeyDown and IsShiftKeyDown()) then
+    if total >= COMMON_DROP and limit == TIP_SOURCES then
         return format(T("manyDrops"), total) .. " · Shift" .. mark, nil
     end
     local first, more = namesText(names, total)
@@ -6311,6 +6428,10 @@ lib.DefineLookup("scrolls", {
 -- { { label, text }, ... } for the scrolls of a recipe (by its name, any of
 -- the names given)
 function lib.RecipeSourceLines(...)
+    return lib.RecipeLinesFor(nil, nil, ...)
+end
+
+function lib.RecipeLinesFor(shift, checkpoint, ...)
     local out = {}
     if not lib.ShowsTooltips() then return out end
     local built = lib.Lookup("scrolls")
@@ -6326,8 +6447,9 @@ function lib.RecipeSourceLines(...)
     end
     local soldText, soldMore, dropText, dropMore
     for _, id in ipairs(scrolls) do
-        if not soldText then soldText, soldMore = lib.VendorText(id) end
-        if not dropText then dropText, dropMore = lib.DropText(id) end
+        if not soldText then soldText, soldMore = lib.VendorText(id, shift, checkpoint) end
+        if not dropText then dropText, dropMore = lib.DropText(id, shift, checkpoint) end
+        if soldText and dropText then break end
     end
     if soldText then out[#out + 1] = { T("soldBy"), soldText, soldMore } end
     if dropText then out[#out + 1] = { T("droppedBy"), dropText, dropMore } end
@@ -6336,13 +6458,13 @@ end
 
 -- The lines for an item, for an addon that draws them in its own block
 -- (EzWoW - Tooltip): { { label, text }, ... } (empty: nothing to show)
-function lib.ItemSourceLines(itemID)
+function lib.ItemSourceLines(itemID, shift, checkpoint)
     local out = {}
     itemID = tonumber(itemID)
     if not itemID or not lib.ShowsTooltips() then return out end
-    local sold, soldMore = lib.VendorText(itemID)
+    local sold, soldMore = lib.VendorText(itemID, shift, checkpoint)
     if sold then out[#out + 1] = { T("soldBy"), sold, soldMore } end
-    local dropped, droppedMore = lib.DropText(itemID)
+    local dropped, droppedMore = lib.DropText(itemID, shift, checkpoint)
     if dropped then out[#out + 1] = { T("droppedBy"), dropped, droppedMore } end
     return out
 end
@@ -6371,6 +6493,9 @@ lib.DefineLookup("npcSpots", {
         return type(data) == "table" and data or nil
     end,
     build = function()
+        local map = _G.EzWoWMapFinderAPI
+        local entities = map and map.EntityIndex and map.EntityIndex()
+        if entities and entities.npc then return entities.npc end
         local index = {}
         local data = _G.EzWoWMapFinderData
         if type(data) ~= "table" then return index end
@@ -6407,37 +6532,39 @@ end
 
 -- shops that sell the item: the closest first, a few named, the rest counted
 -- (nil: no named shop)
-function lib.VendorText(itemID)
+function lib.VendorText(itemID, shift, checkpoint)
     local list = lib.GetVendors(itemID)
     if not list or #list == 0 then return nil end
-    local rows, seen, shared = {}, {}, 0
-    local here = #list > tipLimit() and playerSpot() or nil
+    local limit = tipLimit(shift)
+    local names, distances, seen, shared, total = {}, {}, {}, 0, 0
+    local here = #list > limit and playerSpot() or nil
     local others = lib.vendorsFromOthers and lib.vendorsFromOthers[tonumber(itemID)]
-    for _, npcID in ipairs(list) do
+    for i, npcID in ipairs(list) do
         local name = lib.SourceName("n" .. npcID)
         if name and not seen[name] then
             seen[name] = true
-            rows[#rows + 1] = { name = name, d = distanceTo(here, npcID) }
+            total = total + 1
             if others and others[npcID] then shared = shared + 1 end
+            if limit > TIP_SOURCES or total < COMMON_DROP then
+                local d = distanceTo(here, npcID) or math.huge
+                local pos = #names + 1
+                while pos > 1 and d < distances[pos - 1] do
+                    if pos <= limit then
+                        names[pos], distances[pos] = names[pos - 1], distances[pos - 1]
+                    end
+                    pos = pos - 1
+                end
+                if pos <= limit then names[pos], distances[pos] = name, d end
+            end
         end
+        if checkpoint and i % 16 == 0 then checkpoint() end
     end
-    if #rows == 0 then return nil end
-    -- how many of them came from other players
+    if total == 0 then return nil end
     local mark = shared > 0 and (" |cff8398A6" .. format(T("fromOthers"), shared) .. "|r") or ""
-    -- known distance first (closest first), the rest in their order
-    for i, row in ipairs(rows) do row.i = i end
-    table.sort(rows, function(a, b)
-        if a.d and b.d then return a.d < b.d end
-        if a.d or b.d then return a.d ~= nil end
-        return a.i < b.i
-    end)
-    -- sold all over: only how many (Shift opens the ten closest)
-    if #rows >= COMMON_DROP and not (IsShiftKeyDown and IsShiftKeyDown()) then
-        return format(T("manyVendors"), #rows) .. " · Shift" .. mark, nil
+    if total >= COMMON_DROP and limit == TIP_SOURCES then
+        return format(T("manyVendors"), total) .. " · Shift" .. mark, nil
     end
-    local names = {}
-    for i = 1, math.min(#rows, tipLimit()) do names[i] = rows[i].name end
-    local first, more = namesText(names, #rows)
+    local first, more = namesText(names, total)
     if first then first = first .. mark end
     return first, more
 end

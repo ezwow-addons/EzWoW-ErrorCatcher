@@ -60,6 +60,7 @@ local function buildList(button, opts)
         list:SetBackdrop(BACKDROP)
         list:SetBackdropColor(rgba(colors.bg))
         list:SetBackdropBorderColor(rgba(colors.accent))
+        if ns.Skin then ns.Skin.Card(list) end
     end
 
     list.rows = {}
@@ -72,6 +73,7 @@ local function buildList(button, opts)
         row.highlight:SetAllPoints()
         row.highlight:SetColorTexture(colors.accent[1], colors.accent[2], colors.accent[3], 0.18)
         row.highlight:Hide()
+        if ns.Skin then ns.Skin.Row(row) end
         row.text = row:CreateFontString(nil, "OVERLAY", opts.fontObject or "GameFontHighlightSmall")
         row.text:SetPoint("LEFT", 8, 0)
         row.text:SetPoint("RIGHT", -6, 0)

@@ -72,6 +72,7 @@ end
 
 function ns.PaintRow(row)
     local isSelected = row.entry and row.entry == selected
+    if ns.Skin then ns.Skin.Row(row, isSelected or row.hover) end
     if isSelected then
         row:SetBackdropColor(rgba(S().bgAccent))
         row:SetBackdropBorderColor(rgba(S().accent))
@@ -107,6 +108,7 @@ local function createDetail(parent)
     UIKit:ApplyBackdrop(box)
     box:SetBackdropColor(rgba(S().bgInput))
     box:SetBackdropBorderColor(rgba(S().border))
+    if ns.Skin then ns.Skin.Card(box) end
 
     local scroll = CreateFrame("ScrollFrame", nil, box)
     scroll:SetPoint("TOPLEFT", 8, -8)
@@ -181,6 +183,7 @@ local function buildWindow()
     UIKit:ApplyBackdrop(window, 1, 1)
     window:SetBackdropColor(rgba(S().bgPrimary))
     window:SetBackdropBorderColor(rgba(S().border))
+    if ns.Skin then ns.Skin.Window(window) end
     window.OnMoved = function(self)
         local point, _, relPoint, x, y = self:GetPoint(1)
         ns.db.frames.main = { point, relPoint, math.floor((x or 0) + 0.5), math.floor((y or 0) + 0.5) }
@@ -354,6 +357,7 @@ function ns.ShowDonatePopup()
         UIKit:ApplyBackdrop(copyBox)
         copyBox:SetBackdropColor(S().bgPrimary[1], S().bgPrimary[2], S().bgPrimary[3], 0.98)
         copyBox:SetBackdropBorderColor(rgba(S().accent))
+        if ns.Skin then ns.Skin.Window(copyBox) end
         copyBox.label = copyBox:CreateFontString(nil, "OVERLAY", "GameFontNormal")
         copyBox.label:SetPoint("TOP", 0, -14)
         copyBox.label:SetTextColor(rgba(S().accent))

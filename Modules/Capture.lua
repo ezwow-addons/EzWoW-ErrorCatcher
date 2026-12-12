@@ -8,6 +8,7 @@ local _, ns = ...
 local type, ipairs, tostring, pcall, select = type, ipairs, tostring, pcall, select
 
 local pending = {}        -- errors caught before the saved log is loaded
+local pendingByKey = {}
 local listeners = {}
 local chatNotice          -- set below (one chat line per new error)
 ns.unseen = 0
@@ -85,13 +86,18 @@ local function findEntry(key, session)
     return nil
 end
 
+local function removeOldest(log)
+    local oldest = 1
+    for i = 2, #log do
+        if (log[i].last or 0) < (log[oldest].last or 0) then oldest = i end
+    end
+    return table.remove(log, oldest)
+end
+
 local function prune(log)
-    if #log <= ns.MAX_ENTRIES then return end
-    table.sort(log, function(a, b) return (a.last or 0) > (b.last or 0) end)
-    for i = #log, ns.MAX_ENTRIES + 1, -1 do
-        local e = log[i]
+    while #log > ns.MAX_ENTRIES do
+        local e = removeOldest(log)
         if e and e.key and index[e.key] == e then index[e.key] = nil end
-        log[i] = nil
     end
 end
 
@@ -198,19 +204,23 @@ function ns.SessionRows()
     return out
 end
 
+local function mergeEntry(old, entry)
+    old.count = (old.count or 1) + (entry.count or 1)
+    old.first = math.min(old.first or entry.first, entry.first)
+    old.last = math.max(old.last or entry.last, entry.last)
+    if entry.kind == "blocked" and entry.stack then
+        old.stack, old.context = entry.stack, entry.context
+    end
+    if (not old.stack or old.stack == "") and entry.stack then old.stack = entry.stack end
+    if (not old.locals or old.locals == "") and entry.locals then old.locals = entry.locals end
+end
+
 local function store(entry)
     local log = getLog()
     local session = ns.db and ns.db.session or 0
     local old = findEntry(entry.key, session)
     if old then
-        old.count = (old.count or 1) + 1
-        old.last = entry.last
-        if entry.kind == "blocked" and entry.stack then
-            -- the latest one: the same refused call can come from different code
-            old.stack, old.context = entry.stack, entry.context
-        end
-        if (not old.stack or old.stack == "") and entry.stack then old.stack = entry.stack end
-        if (not old.locals or old.locals == "") and entry.locals then old.locals = entry.locals end
+        mergeEntry(old, entry)
         notify()
         deliver(old, false)
         return
@@ -248,8 +258,12 @@ local function record(kind, message, stack, locals, addon, context)
     entry.key = kind .. "\001" .. message
     if ns.db then
         store(entry)
+    elseif pendingByKey[entry.key] then
+        mergeEntry(pendingByKey[entry.key], entry)
     else
         pending[#pending + 1] = entry
+        pendingByKey[entry.key] = entry
+        if #pending > ns.MAX_ENTRIES then pendingByKey[removeOldest(pending).key] = nil end
     end
 end
 ns.Record = record
@@ -257,15 +271,17 @@ ns.Record = record
 -- A repeat of an error already kept this session that has its stack (and locals): count it without reading
 -- the stack again, which is the slow part. Same result as store() for such a row.
 local function countKnownError(message)
-    if not ns.db then return false end
     local key = "error\001" .. clip(safeString(message) or "?", MAX_MESSAGE)
-    local old = findEntry(key, ns.db.session or 0)
+    local old
+    if ns.db then old = findEntry(key, ns.db.session or 0) else old = pendingByKey[key] end
     if not old or not old.stack or old.stack == "" then return false end
     if (not old.locals or old.locals == "") and type(debuglocals) == "function" then return false end
     old.count = (old.count or 1) + 1
     old.last = now()
-    notify()
-    deliver(old, false)
+    if ns.db then
+        notify()
+        deliver(old, false)
+    end
     return true
 end
 
@@ -413,7 +429,7 @@ frame:SetScript("OnEvent", function(_, event, ...)
         if (...) == ns.ADDON_NAME then
             ns:InitDB()
             for _, entry in ipairs(pending) do store(entry) end
-            pending = {}
+            pending, pendingByKey = {}, {}
         end
         return
     end
