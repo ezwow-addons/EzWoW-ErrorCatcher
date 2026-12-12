@@ -1,9 +1,7 @@
-# v1.0.26
+# v1.0.27
 
 ### 한국어
-
-- 공유 기록을 EzWoW 채널에서 주고받고, 대량 기록을 여러 프레임에 나눠 처리합니다.
+- 반복 오류를 합치는 방식과 오래된 기록 정리를 개선하고 오류 목록을 보기 쉽게 다듬었습니다.
 
 ### English
-
-- Shared records now use the EzWoW channel, and large record batches are processed over multiple frames.
+- Improved how recurring errors are grouped and older entries are removed. Updated the error list layout.
